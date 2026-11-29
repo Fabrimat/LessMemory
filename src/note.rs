@@ -75,7 +75,17 @@ pub fn parse(source: &str, file_stem: &str) -> Note {
 
     let (facts, links) = extract_structure(body);
     let chunks = chunk(body);
-    Note { title, kind, tags, permalink, meta, body: body.to_string(), facts, links, chunks }
+    Note {
+        title,
+        kind,
+        tags,
+        permalink,
+        meta,
+        body: body.to_string(),
+        facts,
+        links,
+        chunks,
+    }
 }
 
 /// Render a new note file. Only used for notes this program creates; existing files
@@ -105,7 +115,10 @@ pub fn render(title: &str, kind: &str, tags: &[String], body: &str) -> String {
 
 pub fn split_frontmatter(source: &str) -> (Option<&str>, &str) {
     let src = source.strip_prefix('\u{feff}').unwrap_or(source);
-    let Some(rest) = src.strip_prefix("---\n").or_else(|| src.strip_prefix("---\r\n")) else {
+    let Some(rest) = src
+        .strip_prefix("---\n")
+        .or_else(|| src.strip_prefix("---\r\n"))
+    else {
         return (None, src);
     };
     let mut offset = 0;
@@ -167,7 +180,9 @@ fn extract_structure(body: &str) -> (Vec<Fact>, Vec<Link>) {
         if in_code {
             continue;
         }
-        let item = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* "));
+        let item = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "));
         match item {
             Some(item) => {
                 if let Some(fact) = parse_fact(item) {
@@ -210,7 +225,11 @@ fn parse_fact(item: &str) -> Option<Fact> {
         .map(|t| t.trim_end_matches([',', '.', ';']).to_string())
         .filter(|t| !t.is_empty())
         .collect();
-    Some(Fact { category: category.to_string(), text: text.to_string(), tags })
+    Some(Fact {
+        category: category.to_string(),
+        text: text.to_string(),
+        tags,
+    })
 }
 
 /// `kind [[Target]]` or a bare `[[Target]]` at the start of a list item.
@@ -223,8 +242,15 @@ fn parse_list_link(item: &str) -> Option<Link> {
     let after = &item[open + 2..];
     let close = after.find("]]")?;
     let target = clean_target(&after[..close])?;
-    let kind = if before.is_empty() { "relates_to" } else { before };
-    Some(Link { kind: kind.to_string(), target })
+    let kind = if before.is_empty() {
+        "relates_to"
+    } else {
+        before
+    };
+    Some(Link {
+        kind: kind.to_string(),
+        target,
+    })
 }
 
 fn inline_links(text: &str, kind: &str) -> Vec<Link> {
@@ -234,7 +260,10 @@ fn inline_links(text: &str, kind: &str) -> Vec<Link> {
         let after = &rest[open + 2..];
         let Some(close) = after.find("]]") else { break };
         if let Some(target) = clean_target(&after[..close]) {
-            out.push(Link { kind: kind.to_string(), target });
+            out.push(Link {
+                kind: kind.to_string(),
+                target,
+            });
         }
         rest = &after[close + 2..];
     }
@@ -274,13 +303,19 @@ fn chunk(body: &str) -> Vec<Chunk> {
             continue;
         }
         if text.chars().count() <= CHUNK_CHARS {
-            chunks.push(Chunk { heading, text: text.to_string() });
+            chunks.push(Chunk {
+                heading,
+                text: text.to_string(),
+            });
             continue;
         }
         let mut buf = String::new();
         for para in text.split("\n\n") {
             if !buf.is_empty() && buf.chars().count() + para.chars().count() > CHUNK_CHARS {
-                chunks.push(Chunk { heading: heading.clone(), text: std::mem::take(&mut buf) });
+                chunks.push(Chunk {
+                    heading: heading.clone(),
+                    text: std::mem::take(&mut buf),
+                });
             }
             if !buf.is_empty() {
                 buf.push_str("\n\n");
@@ -288,7 +323,10 @@ fn chunk(body: &str) -> Vec<Chunk> {
             buf.push_str(para);
         }
         if !buf.trim().is_empty() {
-            chunks.push(Chunk { heading: heading.clone(), text: buf });
+            chunks.push(Chunk {
+                heading: heading.clone(),
+                text: buf,
+            });
         }
     }
     chunks
@@ -312,7 +350,11 @@ pub fn slugify(text: &str) -> String {
 
 /// Slugify each `/`-separated segment, keeping the hierarchy.
 pub fn slugify_path(text: &str) -> String {
-    text.split('/').map(slugify).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/")
+    text.split('/')
+        .map(slugify)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn fold_accent(c: char) -> Vec<char> {
@@ -354,7 +396,11 @@ mod tests {
         assert_eq!(n.facts.len(), 1);
         assert_eq!(n.facts[0].category, "rule");
         assert_eq!(n.facts[0].tags, vec!["ops"]);
-        let kinds: Vec<_> = n.links.iter().map(|l| (l.kind.as_str(), l.target.as_str())).collect();
+        let kinds: Vec<_> = n
+            .links
+            .iter()
+            .map(|l| (l.kind.as_str(), l.target.as_str()))
+            .collect();
         assert_eq!(
             kinds,
             vec![
@@ -385,7 +431,10 @@ mod tests {
     #[test]
     fn slugs_fold_accents() {
         assert_eq!(slugify("Perché è così? Ünïcode!"), "perche-e-cosi-unicode");
-        assert_eq!(slugify_path("Area/Sotto Cartella/Nota"), "area/sotto-cartella/nota");
+        assert_eq!(
+            slugify_path("Area/Sotto Cartella/Nota"),
+            "area/sotto-cartella/nota"
+        );
     }
 
     #[test]

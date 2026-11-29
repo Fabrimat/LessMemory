@@ -941,7 +941,6 @@ dependencies = [
  "memmap2",
  "model2vec-rs",
  "notify",
- "regex",
  "rusqlite",
  "serde",
  "serde_json",

@@ -23,7 +23,11 @@ use crate::config::Config;
 use crate::engine::Engine;
 
 #[derive(Parser)]
-#[command(name = "lessmemory", version, about = "Markdown memory for AI agents, served over MCP")]
+#[command(
+    name = "lessmemory",
+    version,
+    about = "Markdown memory for AI agents, served over MCP"
+)]
 struct Cli {
     /// Path to config.toml (default: $LESSMEMORY_CONFIG or ~/.config/lessmemory/config.toml).
     #[arg(long, global = true)]
@@ -101,10 +105,19 @@ enum HookEvent {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::EmbedWorker { model, idle_timeout } => embed::run_worker(&model, idle_timeout),
-        Command::Hook { event, project, plain } => {
+        Command::EmbedWorker {
+            model,
+            idle_timeout,
+        } => embed::run_worker(&model, idle_timeout),
+        Command::Hook {
+            event,
+            project,
+            plain,
+        } => {
             // Hooks must never fail the agent: even a bad config exits 0 silently.
-            let Ok(config) = Config::load(cli.config.as_deref()) else { return Ok(()) };
+            let Ok(config) = Config::load(cli.config.as_deref()) else {
+                return Ok(());
+            };
             let event = match event {
                 HookEvent::SessionStart => hook::Event::SessionStart,
                 HookEvent::Prompt => hook::Event::Prompt,
@@ -127,7 +140,11 @@ fn run(config: Config, command: Command) -> Result<()> {
             eprintln!("lessmemory: index ready {report}");
             let _watcher = watch::start(engine.clone())?;
             engine.start_housekeeping();
-            if stdio { server::serve_stdio(engine) } else { server::serve_http(engine, &bind) }
+            if stdio {
+                server::serve_stdio(engine)
+            } else {
+                server::serve_http(engine, &bind)
+            }
         }
         Command::Index { rebuild, no_embed } => {
             let engine = Engine::open(config)?;
@@ -137,7 +154,12 @@ fn run(config: Config, command: Command) -> Result<()> {
             println!("{}", json!({ "scan": report, "embedded_chunks": embedded }));
             Ok(())
         }
-        Command::Search { query, project, mode, limit } => {
+        Command::Search {
+            query,
+            project,
+            mode,
+            limit,
+        } => {
             let engine = Engine::open(config)?;
             let args = json!({ "query": query.join(" "), "project": project, "mode": mode, "limit": limit });
             println!("{}", mcp::dispatch(&engine, "search", &args)?);

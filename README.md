@@ -10,8 +10,10 @@ It is built to sit in the background all day and cost (almost) nothing:
 | State | Resident memory | CPU |
 |---|---|---|
 | Idle daemon | ~10 MB | 0 wakeups, 0 CPU ticks |
-| Under load (writes + text search) | ~11 MB peak | |
-| Semantic search | daemon unchanged, plus an embedding worker that exits after 60 s idle | |
+| Under load (300 writes + 200 text searches) | ~12 MB peak | |
+| Semantic search | daemon ~12-13 MB, plus an embedding worker that exits after 60 s idle | |
+| Embedding worker, `potion-multilingual-128M` (default) | ~20 MB steady, ~32 MB peak while loading | load ~0.6 s |
+| Embedding worker, `potion-base-8M` | ~16 MB steady, ~27 MB peak while loading | load ~0.1 s |
 
 Measured with [`scripts/measure.sh`](scripts/measure.sh) on Linux x86_64; run it
 yourself, numbers depend on your notes and model.
@@ -65,7 +67,18 @@ bind = "127.0.0.1:8765"
 enabled = true
 model = "minishlab/potion-multilingual-128M"   # or potion-base-8M for English only
 idle_timeout_secs = 60
+# min_similarity = 0.2     # semantic relevance cutoff, see below
 ```
+
+`embed.min_similarity` is the minimum cosine similarity (shown as the score in
+semantic results) for a semantic hit to be returned; nearest-neighbour search
+always yields something, so without it every query matches. It does not affect
+keyword hits in hybrid mode. The default 0.2 was calibrated on a small mixed
+Italian/English corpus with `potion-multilingual-128M`: paraphrased queries
+scored 0.17 to 0.71 for the right note (mostly above 0.3), while nonsense
+queries peaked around 0.25, so no value separates them perfectly and 0.2
+favours recall (the fused ranking pushes weak hits down anyway). Static models
+are noisy; `potion-base-8M` scores differently and is best used with about 0.3.
 
 ## Run
 

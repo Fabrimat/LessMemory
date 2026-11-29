@@ -109,9 +109,8 @@ impl Engine {
             return Ok(());
         }
         let (_, root) = self.config.project(Some(project))?;
-        let full = root.join(rel);
         let mut store = self.store();
-        if let Ok(bytes) = std::fs::read(&full) {
+        if let Some((bytes, _)) = indexer::read_regular(root, rel) {
             let sum = checksum(&bytes);
             let current: Option<String> = store
                 .conn
@@ -199,8 +198,7 @@ impl Engine {
             let model = self.config.embed.model.clone();
             let mut store = self.store();
             store.ensure_vectors(&model, dim)?;
-            let items: Vec<(i64, Vec<f32>)> =
-                pending.iter().map(|p| p.id).zip(vectors).collect();
+            let items: Vec<(i64, Vec<f32>)> = pending.iter().map(|p| p.id).zip(vectors).collect();
             store.store_vectors(&items)?;
             done += items.len();
         }
@@ -254,8 +252,8 @@ impl Engine {
         let (project, root) = self.config.project(project)?;
         let row = self.find(project, identifier)?;
         let full = paths::contained(root, &row.path)?;
-        let content = std::fs::read_to_string(&full)
-            .with_context(|| format!("reading {}", row.path))?;
+        let content =
+            std::fs::read_to_string(&full).with_context(|| format!("reading {}", row.path))?;
         Ok((row, content))
     }
 
@@ -269,7 +267,11 @@ impl Engine {
             None => {
                 let folder = paths::relative_folder(args.folder.as_deref().unwrap_or(""))?;
                 let file = format!("{}.md", file_name(&args.title));
-                if folder.is_empty() { file } else { format!("{folder}/{file}") }
+                if folder.is_empty() {
+                    file
+                } else {
+                    format!("{folder}/{file}")
+                }
             }
         };
         let full = paths::contained(root, &rel)?;
@@ -338,7 +340,11 @@ impl Engine {
         } else {
             let folder = paths::relative_folder(destination)?;
             let name = row.path.rsplit('/').next().unwrap_or(&row.path);
-            if folder.is_empty() { name.to_string() } else { format!("{folder}/{name}") }
+            if folder.is_empty() {
+                name.to_string()
+            } else {
+                format!("{folder}/{name}")
+            }
         };
         let from = paths::contained(root, &row.path)?;
         let to = paths::contained(root, &dest)?;
@@ -360,7 +366,11 @@ impl Engine {
     pub fn list(&self, folder: Option<&str>, project: Option<&str>) -> Result<Value> {
         let (project, _) = self.config.project(project)?;
         let folder = paths::relative_folder(folder.unwrap_or(""))?;
-        let prefix = if folder.is_empty() { String::new() } else { format!("{folder}/") };
+        let prefix = if folder.is_empty() {
+            String::new()
+        } else {
+            format!("{folder}/")
+        };
         let rows = self.store().list_paths(project, &prefix)?;
         let mut folders = std::collections::BTreeMap::<String, usize>::new();
         let mut notes = Vec::new();
@@ -371,8 +381,10 @@ impl Engine {
                 None => notes.push(json!({"path": r.path, "title": r.title, "type": r.kind})),
             }
         }
-        let folders: Vec<Value> =
-            folders.into_iter().map(|(f, n)| json!({"folder": f, "notes": n})).collect();
+        let folders: Vec<Value> = folders
+            .into_iter()
+            .map(|(f, n)| json!({"folder": f, "notes": n}))
+            .collect();
         Ok(json!({"project": project, "folder": prefix, "folders": folders, "notes": notes}))
     }
 
@@ -425,7 +437,11 @@ impl Engine {
 
     pub fn status(&self) -> Result<Value> {
         let store = self.store();
-        let running = self.embedder.lock().unwrap_or_else(|e| e.into_inner()).running();
+        let running = self
+            .embedder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .running();
         Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "projects": self.config.projects.len(),
@@ -452,11 +468,23 @@ fn file_name(title: &str) -> String {
     let cleaned: String = title
         .trim()
         .chars()
-        .map(|c| if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.') { c } else { ' ' })
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.') {
+                c
+            } else {
+                ' '
+            }
+        })
         .collect();
     let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    let joined = joined.trim_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
-    if joined.is_empty() { "untitled".to_string() } else { joined }
+    let joined = joined
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_string();
+    if joined.is_empty() {
+        "untitled".to_string()
+    } else {
+        joined
+    }
 }
 
 fn apply_edit(current: &str, args: &EditArgs) -> Result<String> {
@@ -486,9 +514,13 @@ fn apply_edit(current: &str, args: &EditArgs) -> Result<String> {
             }
         }
         "replace" => {
-            let find = args.find.as_deref().filter(|f| !f.is_empty()).ok_or_else(|| {
-                anyhow!("operation 'replace' needs `find` (exact text to replace)")
-            })?;
+            let find = args
+                .find
+                .as_deref()
+                .filter(|f| !f.is_empty())
+                .ok_or_else(|| {
+                    anyhow!("operation 'replace' needs `find` (exact text to replace)")
+                })?;
             match current.matches(find).count() {
                 0 => bail!("`find` text not present in the note"),
                 1 => current.replacen(find, content, 1),
@@ -525,7 +557,8 @@ fn replace_section(current: &str, section: &str, content: &str) -> Result<String
     let level_of = |l: &str| -> Option<(usize, String)> {
         let t = l.trim_end();
         let hashes = t.chars().take_while(|c| *c == '#').count();
-        (hashes > 0 && t[hashes..].starts_with(' ')).then(|| (hashes, t[hashes..].trim().to_lowercase()))
+        (hashes > 0 && t[hashes..].starts_with(' '))
+            .then(|| (hashes, t[hashes..].trim().to_lowercase()))
     };
     let start = lines
         .iter()
@@ -549,7 +582,10 @@ fn replace_section(current: &str, section: &str, content: &str) -> Result<String
 }
 
 pub fn now_millis() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// Return freed heap pages to the kernel. glibc keeps them otherwise, which would
@@ -566,7 +602,11 @@ mod tests {
     use super::*;
 
     fn edit(op: &str, content: &str) -> EditArgs {
-        EditArgs { operation: op.into(), content: content.into(), ..Default::default() }
+        EditArgs {
+            operation: op.into(),
+            content: content.into(),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -591,6 +631,31 @@ mod tests {
         a.find = Some("x".into());
         assert!(apply_edit("x x", &a).is_err());
         assert_eq!(apply_edit("x y", &a).unwrap(), "Z y");
+    }
+
+    #[test]
+    fn file_changed_ignores_symlinks() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.md"), "# S\nsecret").unwrap();
+        symlink(outside.path().join("secret.md"), root.path().join("x.md")).unwrap();
+        symlink(outside.path(), root.path().join("sub")).unwrap();
+        std::fs::write(root.path().join("ok.md"), "# Ok\nfine").unwrap();
+        let mut config = Config::default();
+        config.projects.clear();
+        config
+            .projects
+            .insert("p".into(), root.path().to_path_buf());
+        config.default_project = "p".into();
+        config.data_dir = data.path().to_path_buf();
+        let engine = Engine::open(config).unwrap();
+        engine.file_changed("p", "x.md").unwrap();
+        engine.file_changed("p", "sub/secret.md").unwrap();
+        assert_eq!(engine.store().stamps("p").unwrap().len(), 0);
+        engine.file_changed("p", "ok.md").unwrap();
+        assert_eq!(engine.store().stamps("p").unwrap().len(), 1);
     }
 
     #[test]

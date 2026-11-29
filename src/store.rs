@@ -95,7 +95,9 @@ impl Store {
     }
 
     fn migrate(&self) -> Result<()> {
-        let version: i64 = self.conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let version: i64 = self
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version == SCHEMA_VERSION {
             return Ok(());
         }
@@ -155,7 +157,8 @@ impl Store {
              );
              CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
-        self.conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        self.conn
+            .pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(())
     }
 
@@ -258,8 +261,15 @@ impl Store {
             )?;
             let tag_text = note.tags.join(" ");
             // A note with no body still deserves one searchable row for its title.
-            let fallback = [crate::note::Chunk { heading: String::new(), text: String::new() }];
-            let chunks = if note.chunks.is_empty() { &fallback[..] } else { &note.chunks[..] };
+            let fallback = [crate::note::Chunk {
+                heading: String::new(),
+                text: String::new(),
+            }];
+            let chunks = if note.chunks.is_empty() {
+                &fallback[..]
+            } else {
+                &note.chunks[..]
+            };
             for (ord, c) in chunks.iter().enumerate() {
                 chunk.execute(params![id, ord as i64, c.heading, c.text])?;
                 let cid = tx.last_insert_rowid();
@@ -291,9 +301,15 @@ impl Store {
 
     /// Find a note by path, permalink, or title (in that order of precedence).
     pub fn resolve(&self, project: &str, identifier: &str) -> Result<Option<NoteRow>> {
-        let ident = identifier.trim().trim_start_matches("memory://").trim_matches('/');
-        let with_ext =
-            if ident.ends_with(".md") { ident.to_string() } else { format!("{ident}.md") };
+        let ident = identifier
+            .trim()
+            .trim_start_matches("memory://")
+            .trim_matches('/');
+        let with_ext = if ident.ends_with(".md") {
+            ident.to_string()
+        } else {
+            format!("{ident}.md")
+        };
         let slug = crate::note::slugify_path(ident.trim_end_matches(".md"));
         let row = self
             .conn
@@ -336,7 +352,11 @@ impl Store {
              FROM links l WHERE l.note_id = ?1",
         )?;
         let rows = stmt.query_map(params![note_id, project], |r| {
-            Ok(LinkRow { kind: r.get(0)?, target: r.get(1)?, resolved: r.get(2)? })
+            Ok(LinkRow {
+                kind: r.get(0)?,
+                target: r.get(1)?,
+                resolved: r.get(2)?,
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -356,8 +376,9 @@ impl Store {
     }
 
     pub fn facts(&self, note_id: i64) -> Result<Vec<(String, String)>> {
-        let mut stmt =
-            self.conn.prepare_cached("SELECT category, text FROM facts WHERE note_id = ?1")?;
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT category, text FROM facts WHERE note_id = ?1")?;
         let rows = stmt.query_map([note_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -423,13 +444,20 @@ impl Store {
             let title: String = r.get(1)?;
             let heading: String = r.get(2)?;
             let text: String = r.get(3)?;
-            Ok(PendingChunk { id: r.get(0)?, text: embed_text(&title, &heading, &text) })
+            Ok(PendingChunk {
+                id: r.get(0)?,
+                text: embed_text(&title, &heading, &text),
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn pending_count(&self) -> Result<i64> {
-        Ok(self.conn.query_row("SELECT count(*) FROM chunks WHERE embedded = 0", [], |r| r.get(0))?)
+        Ok(self
+            .conn
+            .query_row("SELECT count(*) FROM chunks WHERE embedded = 0", [], |r| {
+                r.get(0)
+            })?)
     }
 
     /// Store vectors for chunks. Chunks deleted meanwhile (the file changed while the
@@ -458,7 +486,8 @@ impl Store {
     /// Release memory and fold the WAL back into the main file. Called when the
     /// daemon goes idle so that a resting process holds no write-ahead log or cache.
     pub fn compact_idle(&self) -> Result<()> {
-        self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;")?;
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;")?;
         Ok(())
     }
 }

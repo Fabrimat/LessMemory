@@ -8,7 +8,6 @@
 //! than approximated.
 
 use anyhow::{Result, anyhow, bail};
-use regex::Regex;
 use serde::Deserialize;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -43,9 +42,39 @@ pub enum PatternSpec {
 /// One step of a flattened normalizer pipeline.
 enum Step {
     Charsmap(Charsmap),
-    ReplaceText { from: String, to: String },
-    ReplaceRegex { regex: Regex, to: String },
-    Strip { left: bool, right: bool },
+    ReplaceText {
+        from: String,
+        to: String,
+    },
+    /// A regex replacement of the form `X+` or `X{n,}`: every run of at least
+    /// `min` characters satisfying `class` becomes `to`.
+    ReplaceRuns {
+        class: CharClass,
+        min: usize,
+        to: String,
+    },
+    Strip {
+        left: bool,
+        right: bool,
+    },
+}
+
+/// A character class of a regex pattern.
+type CharClass = fn(char) -> bool;
+
+/// The regex patterns this module reproduces, as (pattern, class, minimum run).
+///
+/// `tokenizers` compiles them with Oniguruma, whose `\s` on UTF-8 text is the
+/// Unicode `White_Space` set (its `CR_Space` table), the same set as
+/// [`char::is_whitespace`]. Any other pattern sends the model to the crate.
+const KNOWN_PATTERNS: &[(&str, CharClass, usize)] = &[
+    (r"\s+", char::is_whitespace, 1),
+    (r" {2,}", is_space, 2),
+    (r" +", is_space, 1),
+];
+
+fn is_space(c: char) -> bool {
+    c == ' '
 }
 
 /// A normalizer pipeline, applied step by step in declaration order.
@@ -72,9 +101,7 @@ impl Normalizer {
             text = match step {
                 Step::Charsmap(map) => map.normalize(&text),
                 Step::ReplaceText { from, to } => text.replace(from.as_str(), to),
-                Step::ReplaceRegex { regex, to } => {
-                    regex.replace_all(&text, to.as_str()).into_owned()
-                }
+                Step::ReplaceRuns { class, min, to } => replace_runs(&text, *class, *min, to),
                 Step::Strip { left, right } => strip(&text, *left, *right).to_owned(),
             };
         }
@@ -113,18 +140,19 @@ fn flatten(spec: NormalizerSpec, steps: &mut Vec<Step>) -> Result<bool> {
         } => {
             steps.push(Step::ReplaceText { from, to: content });
         }
-        // The crate uses Oniguruma; the patterns seen in practice (`\s+`, ` {2,}`)
-        // mean the same in the `regex` crate. `$` would be a group reference in
-        // `regex` replacements, so contents containing it are taken literally.
+        // The crate inserts `content` literally (no group references), so a
+        // known pattern is fully described by its character class and run length.
         NormalizerSpec::Replace {
             pattern: PatternSpec::Regex(pattern),
             content,
         } => {
-            let regex =
-                Regex::new(&pattern).map_err(|e| anyhow!("normalizer regex {pattern:?}: {e}"))?;
-            steps.push(Step::ReplaceRegex {
-                regex,
-                to: content.replace('$', "$$"),
+            let Some(&(_, class, min)) = KNOWN_PATTERNS.iter().find(|(p, ..)| *p == pattern) else {
+                return Ok(false);
+            };
+            steps.push(Step::ReplaceRuns {
+                class,
+                min,
+                to: content,
             });
         }
         NormalizerSpec::Strip {
@@ -139,6 +167,32 @@ fn flatten(spec: NormalizerSpec, steps: &mut Vec<Step>) -> Result<bool> {
         NormalizerSpec::Unsupported => return Ok(false),
     }
     Ok(true)
+}
+
+/// Replace every maximal run of at least `min` characters in `class` with `to`.
+fn replace_runs(text: &str, class: CharClass, min: usize, to: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut run_start = None;
+    let mut run_len = 0;
+    let flush = |out: &mut String, start: usize, end: usize, len: usize| {
+        out.push_str(if len >= min { to } else { &text[start..end] });
+    };
+    for (i, c) in text.char_indices() {
+        if class(c) {
+            run_start.get_or_insert(i);
+            run_len += 1;
+            continue;
+        }
+        if let Some(start) = run_start.take() {
+            flush(&mut out, start, i, run_len);
+            run_len = 0;
+        }
+        out.push(c);
+    }
+    if let Some(start) = run_start {
+        flush(&mut out, start, text.len(), run_len);
+    }
+    out
 }
 
 fn strip(text: &str, left: bool, right: bool) -> &str {
@@ -312,5 +366,46 @@ mod tests {
         let spec: NormalizerSpec =
             serde_json::from_str(r#"{"type":"Sequence","normalizers":[{"type":"NFKC"}]}"#).unwrap();
         assert!(Normalizer::from_spec(Some(spec)).unwrap().is_none());
+        let spec: NormalizerSpec = serde_json::from_str(
+            r#"{"type":"Replace","pattern":{"Regex":"[a-z]+"},"content":"x"}"#,
+        )
+        .unwrap();
+        assert!(Normalizer::from_spec(Some(spec)).unwrap().is_none());
+    }
+
+    /// Every known regex pattern, and Strip, against `tokenizers` (Oniguruma),
+    /// with code points placed inside, around and in runs: all of them up to
+    /// U+3100 (every whitespace character lies below), a sample above.
+    #[test]
+    fn known_patterns_match_tokenizers() {
+        use tokenizers::normalizers::NormalizerWrapper;
+        use tokenizers::{NormalizedString, Normalizer as _};
+
+        for (pattern, ..) in KNOWN_PATTERNS {
+            for strip in [false, true] {
+                let mut nodes = vec![serde_json::json!(
+                    {"type": "Replace", "pattern": {"Regex": pattern}, "content": "_$1"})];
+                if strip {
+                    nodes.push(serde_json::json!(
+                        {"type": "Strip", "strip_left": true, "strip_right": true}));
+                }
+                let spec = serde_json::json!({"type": "Sequence", "normalizers": nodes});
+                let theirs: NormalizerWrapper = serde_json::from_value(spec.clone()).unwrap();
+                let ours = Normalizer::from_spec(Some(serde_json::from_value(spec).unwrap()))
+                    .unwrap()
+                    .unwrap();
+                let mut text = String::new();
+                let code_points = (0..0x3100).chain((0x3100..=0x10ffff).step_by(97));
+                for c in code_points.filter_map(char::from_u32) {
+                    text.clear();
+                    for part in [&format!("{c}a{c}{c} b  {c}"), "  x\u{a0} \t"] {
+                        text.push_str(part);
+                    }
+                    let mut normalized = NormalizedString::from(text.as_str());
+                    theirs.normalize(&mut normalized).unwrap();
+                    assert_eq!(ours.apply(&text), normalized.get(), "{pattern} {c:?}");
+                }
+            }
+        }
     }
 }

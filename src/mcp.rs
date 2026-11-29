@@ -63,16 +63,24 @@ fn initialize(params: &Value) -> Value {
 
 fn call_tool(engine: &Arc<Engine>, params: &Value) -> Value {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     match dispatch(engine, name, &args) {
         Ok(text) => json!({ "content": [{ "type": "text", "text": text }] }),
         // Tool failures are results with isError, so the model can read and adapt.
-        Err(e) => json!({ "content": [{ "type": "text", "text": format!("{e:#}") }], "isError": true }),
+        Err(e) => {
+            json!({ "content": [{ "type": "text", "text": format!("{e:#}") }], "isError": true })
+        }
     }
 }
 
 fn s(args: &Value, key: &str) -> Option<String> {
-    args.get(key).and_then(Value::as_str).map(str::to_string).filter(|v| !v.is_empty())
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|v| !v.is_empty())
 }
 
 fn req(args: &Value, key: &str) -> Result<String> {
@@ -80,15 +88,22 @@ fn req(args: &Value, key: &str) -> Result<String> {
 }
 
 fn n(args: &Value, key: &str) -> Option<u64> {
-    args.get(key).and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+    args.get(key)
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
 }
 
 fn string_list(args: &Value, key: &str) -> Vec<String> {
     match args.get(key) {
-        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
-        Some(Value::String(s)) => {
-            s.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect()
-        }
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        Some(Value::String(s)) => s
+            .split(',')
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -103,10 +118,17 @@ pub fn dispatch(engine: &Arc<Engine>, name: &str, args: &Value) -> Result<String
                 project: project.map(str::to_string),
                 mode: s(args, "mode"),
                 limit: n(args, "limit").map(|v| v as usize),
-                filters: Filters { kind: s(args, "type"), tag: s(args, "tag"), folder: s(args, "folder") },
+                filters: Filters {
+                    kind: s(args, "type"),
+                    tag: s(args, "tag"),
+                    folder: s(args, "folder"),
+                },
             })?;
             if hits.is_empty() {
-                return Ok("No matches. Try other words, or mode=semantic for meaning-based search.".into());
+                return Ok(
+                    "No matches. Try other words, or mode=semantic for meaning-based search."
+                        .into(),
+                );
             }
             let mut out = String::new();
             for (i, h) in hits.iter().enumerate() {
@@ -129,7 +151,10 @@ pub fn dispatch(engine: &Arc<Engine>, name: &str, args: &Value) -> Result<String
         }
         "read" => {
             let (row, content) = engine.read(&req(args, "identifier")?, project)?;
-            Ok(format!("path: {}\nchecksum: {}\n\n{}", row.path, row.checksum, content))
+            Ok(format!(
+                "path: {}\nchecksum: {}\n\n{}",
+                row.path, row.checksum, content
+            ))
         }
         "write" => {
             let w = engine.write(&WriteArgs {
@@ -140,7 +165,10 @@ pub fn dispatch(engine: &Arc<Engine>, name: &str, args: &Value) -> Result<String
                 tags: string_list(args, "tags"),
                 kind: s(args, "type"),
                 project: project.map(str::to_string),
-                overwrite: args.get("overwrite").and_then(Value::as_bool).unwrap_or(false),
+                overwrite: args
+                    .get("overwrite")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             })?;
             let verb = if w.created { "Created" } else { "Overwrote" };
             Ok(format!("{verb} {}\nchecksum: {}", w.path, w.checksum))
@@ -157,19 +185,38 @@ pub fn dispatch(engine: &Arc<Engine>, name: &str, args: &Value) -> Result<String
             })?;
             Ok(format!("Edited {}\nchecksum: {}", w.path, w.checksum))
         }
-        "delete" => Ok(format!("Deleted {}", engine.delete(&req(args, "identifier")?, project)?)),
+        "delete" => Ok(format!(
+            "Deleted {}",
+            engine.delete(&req(args, "identifier")?, project)?
+        )),
         "move" => {
-            let dest = engine.move_note(&req(args, "identifier")?, &req(args, "destination")?, project)?;
+            let dest = engine.move_note(
+                &req(args, "identifier")?,
+                &req(args, "destination")?,
+                project,
+            )?;
             Ok(format!("Moved to {dest}"))
         }
-        "list" => Ok(serde_json::to_string_pretty(&engine.list(s(args, "folder").as_deref(), project)?)?),
-        "context" => Ok(serde_json::to_string_pretty(&engine.context(&req(args, "identifier")?, project)?)?),
+        "list" => Ok(serde_json::to_string_pretty(
+            &engine.list(s(args, "folder").as_deref(), project)?,
+        )?),
+        "context" => Ok(serde_json::to_string_pretty(
+            &engine.context(&req(args, "identifier")?, project)?,
+        )?),
         "recent" => {
-            let rows = engine.recent(project, n(args, "days").unwrap_or(7), n(args, "limit").unwrap_or(20) as usize)?;
+            let rows = engine.recent(
+                project,
+                n(args, "days").unwrap_or(7),
+                n(args, "limit").unwrap_or(20) as usize,
+            )?;
             if rows.is_empty() {
                 return Ok("No notes changed in that period.".into());
             }
-            Ok(rows.iter().map(|r| format!("- {} ({})", r.title, r.path)).collect::<Vec<_>>().join("\n"))
+            Ok(rows
+                .iter()
+                .map(|r| format!("- {} ({})", r.title, r.path))
+                .collect::<Vec<_>>()
+                .join("\n"))
         }
         "projects" => Ok(serde_json::to_string_pretty(&engine.projects()?)?),
         other => Err(anyhow!("unknown tool '{other}'")),
@@ -186,7 +233,8 @@ fn tool(name: &str, description: &str, props: Value, required: &[&str], read_onl
 }
 
 pub fn tool_list() -> Vec<Value> {
-    let project = json!({ "type": "string", "description": "Project name; omit for the default project." });
+    let project =
+        json!({ "type": "string", "description": "Project name; omit for the default project." });
     let ident = json!({ "type": "string", "description": "Note path (e.g. area/note.md), permalink, or title." });
     vec![
         tool(
@@ -277,6 +325,12 @@ pub fn tool_list() -> Vec<Value> {
             &["identifier"],
             false,
         ),
-        tool("projects", "List projects with note counts.", json!({}), &[], true),
+        tool(
+            "projects",
+            "List projects with note counts.",
+            json!({}),
+            &[],
+            true,
+        ),
     ]
 }

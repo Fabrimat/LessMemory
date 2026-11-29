@@ -53,8 +53,14 @@ pub fn start(engine: Arc<Engine>) -> Result<notify::RecommendedWatcher> {
                 }
                 let mut rescan: BTreeSet<String> = BTreeSet::new();
                 for path in changed {
-                    let Some((project, rel)) = locate(&roots, &path) else { continue };
-                    if rel.rsplit('/').next().is_some_and(|name| name.starts_with('.')) {
+                    let Some((project, rel)) = locate(&roots, &path) else {
+                        continue;
+                    };
+                    if rel
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|name| name.starts_with('.'))
+                    {
                         continue; // our temp files, editor swap files, .git
                     }
                     if rel.ends_with(".md") {

@@ -36,7 +36,10 @@ pub fn serve_http(engine: Arc<Engine>, bind: &str) -> Result<()> {
         .build()?;
     runtime.block_on(async move {
         let listener = bind_listener(bind).await?;
-        eprintln!("lessmemory: serving MCP on http://{}/mcp", listener.local_addr()?);
+        eprintln!(
+            "lessmemory: serving MCP on http://{}/mcp",
+            listener.local_addr()?
+        );
         loop {
             let (stream, _) = match listener.accept().await {
                 Ok(s) => s,
@@ -75,10 +78,15 @@ async fn bind_listener(bind: &str) -> Result<TcpListener> {
         std_listener.set_nonblocking(true)?;
         return Ok(TcpListener::from_std(std_listener)?);
     }
-    TcpListener::bind(bind).await.with_context(|| format!("binding {bind}"))
+    TcpListener::bind(bind)
+        .await
+        .with_context(|| format!("binding {bind}"))
 }
 
-async fn route(engine: Arc<Engine>, req: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
+async fn route(
+    engine: Arc<Engine>,
+    req: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>, Infallible> {
     if let Some(expected) = &engine.config.server.token {
         let ok = req
             .headers()
@@ -87,7 +95,10 @@ async fn route(engine: Arc<Engine>, req: Request<Incoming>) -> Result<Response<F
             .and_then(|v| v.strip_prefix("Bearer "))
             .is_some_and(|t| constant_time_eq(t.as_bytes(), expected.as_bytes()));
         if !ok {
-            return Ok(plain(StatusCode::UNAUTHORIZED, "missing or wrong bearer token"));
+            return Ok(plain(
+                StatusCode::UNAUTHORIZED,
+                "missing or wrong bearer token",
+            ));
         }
     } else if !origin_allowed(&req) {
         // Without a token, refuse browser requests from foreign origins (DNS rebinding).
@@ -129,8 +140,11 @@ async fn handle_post(engine: Arc<Engine>, req: Request<Incoming>) -> Response<Fu
     };
     let reply = tokio::task::spawn_blocking(move || match &message {
         Value::Array(batch) => {
-            let out: Vec<Value> = batch.iter().filter_map(|m| mcp::handle(&engine, m)).collect();
-            (!out.is_empty()).then(|| Value::Array(out))
+            let out: Vec<Value> = batch
+                .iter()
+                .filter_map(|m| mcp::handle(&engine, m))
+                .collect();
+            (!out.is_empty()).then_some(Value::Array(out))
         }
         single => mcp::handle(&engine, single),
     })
@@ -146,9 +160,19 @@ fn origin_allowed(req: &Request<Incoming>) -> bool {
     let Some(origin) = req.headers().get(ORIGIN).and_then(|v| v.to_str().ok()) else {
         return true; // non-browser clients do not send Origin
     };
-    let host = origin.split("://").nth(1).unwrap_or("").split(['/', ':']).next().unwrap_or("");
+    let host = origin
+        .split("://")
+        .nth(1)
+        .unwrap_or("")
+        .split(['/', ':'])
+        .next()
+        .unwrap_or("");
     let host = if origin.contains("://[") {
-        origin.split("://").nth(1).and_then(|r| r.split(']').next()).map(|h| h.trim_start_matches('['))
+        origin
+            .split("://")
+            .nth(1)
+            .and_then(|r| r.split(']').next())
+            .map(|h| h.trim_start_matches('['))
             .unwrap_or("")
     } else {
         host
@@ -187,8 +211,11 @@ pub fn serve_stdio(engine: Arc<Engine>) -> Result<()> {
         }
         let reply = match serde_json::from_str::<Value>(&line) {
             Ok(Value::Array(batch)) => {
-                let out: Vec<Value> = batch.iter().filter_map(|m| mcp::handle(&engine, m)).collect();
-                (!out.is_empty()).then(|| Value::Array(out))
+                let out: Vec<Value> = batch
+                    .iter()
+                    .filter_map(|m| mcp::handle(&engine, m))
+                    .collect();
+                (!out.is_empty()).then_some(Value::Array(out))
             }
             Ok(msg) => mcp::handle(&engine, &msg),
             Err(e) => Some(serde_json::json!({

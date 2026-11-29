@@ -19,7 +19,9 @@ pub fn relative_note_path(raw: &str) -> Result<String> {
     for component in path.components() {
         match component {
             Component::Normal(seg) => {
-                let seg = seg.to_str().ok_or_else(|| anyhow::anyhow!("path is not UTF-8"))?;
+                let seg = seg
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("path is not UTF-8"))?;
                 if seg.starts_with('.') {
                     bail!("hidden path segments are not allowed: {raw}");
                 }

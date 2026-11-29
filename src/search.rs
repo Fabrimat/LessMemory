@@ -92,7 +92,14 @@ pub fn semantic(
          ORDER BY v.distance",
     )?;
     let rows = stmt.query_map(
-        params![f32_bytes(vector), k, project, filters.kind, filters.tag, folder_prefix(filters)],
+        params![
+            f32_bytes(vector),
+            k,
+            project,
+            filters.kind,
+            filters.tag,
+            folder_prefix(filters)
+        ],
         |r| {
             let tags: String = r.get(3)?;
             let distance: f64 = r.get(6)?;
@@ -103,7 +110,7 @@ pub fn semantic(
                 tags: serde_json::from_str(&tags).unwrap_or_default(),
                 section: r.get(4)?,
                 snippet: r.get(5)?,
-                score: 1.0 - distance,
+                score: similarity(distance),
             })
         },
     )?;
@@ -116,6 +123,13 @@ pub fn semantic(
     Ok(hits)
 }
 
+/// The vec0 table uses `distance_metric=cosine`, so distance is `1 - cos` (0..2)
+/// and the cosine similarity is its complement.
+fn similarity(distance: f64) -> f64 {
+    1.0 - distance
+}
+
+/// Keeps hits scoring at least `min_similarity`. A NaN score (zero vector) never passes.
 fn retain_similar(mut hits: Vec<Hit>, min_similarity: f32) -> Vec<Hit> {
     hits.retain(|h| h.score >= f64::from(min_similarity));
     hits
@@ -140,7 +154,11 @@ pub fn fuse(text_hits: Vec<Hit>, semantic_hits: Vec<Hit>, limit: usize) -> Vec<H
             hit
         })
         .collect();
-    fused.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
+    fused.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.path.cmp(&b.path))
+    });
     fused.truncate(limit);
     fused
 }
@@ -186,13 +204,19 @@ fn fts(
             })
         },
     )?;
-    Ok(group_best(rows.collect::<rusqlite::Result<Vec<_>>>()?, limit))
+    Ok(group_best(
+        rows.collect::<rusqlite::Result<Vec<_>>>()?,
+        limit,
+    ))
 }
 
 /// Rows arrive best-first; keep the first (best) chunk per note.
 fn group_best(rows: Vec<Hit>, limit: usize) -> Vec<Hit> {
     let mut seen = std::collections::HashSet::new();
-    rows.into_iter().filter(|h| seen.insert(h.path.clone())).take(limit).collect()
+    rows.into_iter()
+        .filter(|h| seen.insert(h.path.clone()))
+        .take(limit)
+        .collect()
 }
 
 fn folder_prefix(filters: &Filters) -> Option<String> {
@@ -219,7 +243,13 @@ fn fts_query(tokens: &[String], joiner: &str) -> String {
     tokens
         .iter()
         .enumerate()
-        .map(|(i, t)| if i == last { format!("\"{t}\"*") } else { format!("\"{t}\"") })
+        .map(|(i, t)| {
+            if i == last {
+                format!("\"{t}\"*")
+            } else {
+                format!("\"{t}\"")
+            }
+        })
         .collect::<Vec<_>>()
         .join(joiner)
 }
@@ -228,7 +258,11 @@ fn fts_query(tokens: &[String], joiner: &str) -> String {
 fn snippet(text: &str, tokens: &[String]) -> String {
     const WIDTH: usize = 240;
     let lower = text.to_lowercase();
-    let at = tokens.iter().filter_map(|t| lower.find(t.as_str())).min().unwrap_or(0);
+    let at = tokens
+        .iter()
+        .filter_map(|t| lower.find(t.as_str()))
+        .min()
+        .unwrap_or(0);
     // `lower` can differ in byte length from `text`; map through char offsets.
     let char_at = lower[..at.min(lower.len())].chars().count();
     let start = char_at.saturating_sub(WIDTH / 3);
@@ -266,6 +300,21 @@ mod tests {
         let kept = retain_similar(vec![hit("a", 0.6), hit("b", 0.25), hit("c", 0.1)], 0.25);
         let paths: Vec<_> = kept.iter().map(|h| h.path.as_str()).collect();
         assert_eq!(paths, ["a", "b"]);
+    }
+
+    #[test]
+    fn similarity_is_cosine_from_distance() {
+        assert!((similarity(0.0) - 1.0).abs() < 1e-12);
+        assert!((similarity(0.75) - 0.25).abs() < 1e-12);
+        assert!(similarity(1.5) < 0.0);
+    }
+
+    #[test]
+    fn similarity_cutoff_drops_nan_and_negative_scores() {
+        let kept = retain_similar(vec![hit("a", f64::NAN), hit("b", -0.5), hit("c", 0.3)], 0.2);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].path, "c");
+        assert_eq!(retain_similar(vec![hit("d", -0.5)], -1.0).len(), 1);
     }
 
     #[test]

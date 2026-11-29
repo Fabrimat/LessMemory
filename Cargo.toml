@@ -33,7 +33,6 @@ hf-hub = { version = "0.4", optional = true, default-features = false, features 
 memmap2 = { version = "0.9", optional = true }
 # Compact Unigram tokenizer used by the embedding worker in place of `tokenizers`.
 fst = { version = "0.4", optional = true }
-regex = { version = "1", optional = true }
 unicode-segmentation = { version = "1", optional = true }
 libc = "0.2"
 
@@ -45,7 +44,6 @@ embed = [
     "dep:hf-hub",
     "dep:memmap2",
     "dep:fst",
-    "dep:regex",
     "dep:unicode-segmentation",
 ]
 

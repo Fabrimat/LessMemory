@@ -50,7 +50,12 @@ pub fn run(config: &Config, event: Event, project: Option<&str>, plain: bool) ->
     Ok(())
 }
 
-fn build(config: &Config, event: &Event, project: Option<&str>, payload: &Value) -> Result<Option<String>> {
+fn build(
+    config: &Config,
+    event: &Event,
+    project: Option<&str>,
+    payload: &Value,
+) -> Result<Option<String>> {
     let (project, _) = config.project(project)?;
     let db = config.db_path();
     if !db.exists() {
@@ -73,7 +78,9 @@ fn build(config: &Config, event: &Event, project: Option<&str>, payload: &Value)
 }
 
 fn session_brief(store: &Store, project: &str, repo: Option<&str>) -> Result<String> {
-    let folder_hint = repo.map(|r| format!("`{r}/`")).unwrap_or_else(|| "a topic folder".into());
+    let folder_hint = repo
+        .map(|r| format!("`{r}/`"))
+        .unwrap_or_else(|| "a topic folder".into());
     let mut out = format!(
         "## Memory (lessmemory)\n\
          You have a shared, persistent Markdown memory through the lessmemory MCP tools \
@@ -146,7 +153,8 @@ fn prompt_matches(store: &Store, project: &str, prompt: &str) -> Result<Option<S
     if relevant.is_empty() {
         return Ok(None);
     }
-    let mut out = String::from("Possibly relevant notes in lessmemory memory (read them if useful):\n");
+    let mut out =
+        String::from("Possibly relevant notes in lessmemory memory (read them if useful):\n");
     for h in relevant {
         out.push_str(&format!("- {} ({}): {}\n", h.title, h.path, h.snippet));
     }
@@ -166,7 +174,9 @@ pub fn repo_name(dir: &Path) -> Option<String> {
             let text = std::fs::read_to_string(&git).ok()?;
             let gitdir = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
             // <main>/.git/worktrees/<name>  ->  <main>
-            let main = gitdir.ancestors().find(|a| a.file_name().is_some_and(|n| n == ".git"))?;
+            let main = gitdir
+                .ancestors()
+                .find(|a| a.file_name().is_some_and(|n| n == ".git"))?;
             return main.parent().and_then(name_of);
         }
         cur = d.parent();

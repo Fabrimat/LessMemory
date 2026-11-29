@@ -41,9 +41,10 @@ pub fn scan(store: &mut Store, project: &str, root: &Path, rebuild: bool) -> Res
         .collect();
     let mut report = ScanReport::default();
 
-    let walker = WalkDir::new(root).follow_links(false).into_iter().filter_entry(|e| {
-        e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.')
-    });
+    let walker = WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'));
     for entry in walker {
         let entry = match entry {
             Ok(e) => e,
@@ -55,8 +56,12 @@ pub fn scan(store: &mut Store, project: &str, root: &Path, rebuild: bool) -> Res
         if !entry.file_type().is_file() {
             continue;
         }
-        let Ok(rel) = entry.path().strip_prefix(root) else { continue };
-        let Some(rel) = rel.to_str().map(|s| s.replace('\\', "/")) else { continue };
+        let Ok(rel) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        let Some(rel) = rel.to_str().map(|s| s.replace('\\', "/")) else {
+            continue;
+        };
         if !is_note_path(&rel) {
             continue;
         }
@@ -94,17 +99,38 @@ pub fn scan(store: &mut Store, project: &str, root: &Path, rebuild: bool) -> Res
     Ok(report)
 }
 
-/// Re-index one file after a write or a watcher event. Missing file = removal.
+/// Read a note without following symlinks: the final component is opened with
+/// O_NOFOLLOW, ancestors must resolve inside the project root, and only regular
+/// files qualify. Returns None for anything else (missing, link, directory, escape).
+pub fn read_regular(root: &Path, rel: &str) -> Option<(Vec<u8>, std::fs::Metadata)> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let full = crate::paths::contained(root, rel).ok()?;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&full)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut bytes).ok()?;
+    Some((bytes, meta))
+}
+
+/// Re-index one file after a write or a watcher event. Missing file, symlink or
+/// anything that is not a regular file inside the project = removal.
 pub fn index_one(store: &mut Store, project: &str, root: &Path, rel: &str) -> Result<()> {
-    let full = root.join(rel);
-    match std::fs::metadata(&full) {
-        Ok(meta) if meta.is_file() => {
-            let bytes = std::fs::read(&full)?;
+    match read_regular(root, rel) {
+        Some((bytes, meta)) => {
             let sum = checksum(&bytes);
             let (mtime, size) = stamp(&meta);
             index_bytes(store, project, rel, &bytes, &sum, mtime, size)
         }
-        _ => store.remove(project, rel).map(|_| ()),
+        None => store.remove(project, rel).map(|_| ()),
     }
 }
 
@@ -118,7 +144,10 @@ fn index_bytes(
     size: i64,
 ) -> Result<()> {
     let text = String::from_utf8_lossy(bytes);
-    let stem = Path::new(rel).file_stem().and_then(|s| s.to_str()).unwrap_or(rel);
+    let stem = Path::new(rel)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(rel);
     let parsed = note::parse(&text, stem);
     store.upsert(project, rel, &parsed, sum, mtime, size)?;
     Ok(())
@@ -132,4 +161,51 @@ fn stamp(meta: &std::fs::Metadata) -> (i64, i64) {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
     (mtime, meta.len() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn count(store: &Store, project: &str) -> usize {
+        store.stamps(project).unwrap().len()
+    }
+
+    fn setup() -> (tempfile::TempDir, tempfile::TempDir, Store) {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let store = Store::open(&root.path().join(".db")).unwrap();
+        (root, outside, store)
+    }
+
+    #[test]
+    fn regular_file_indexes() {
+        let (root, _o, mut store) = setup();
+        std::fs::write(root.path().join("a.md"), "# A\nhello").unwrap();
+        index_one(&mut store, "p", root.path(), "a.md").unwrap();
+        assert_eq!(count(&store, "p"), 1);
+    }
+
+    #[test]
+    fn symlinked_file_is_not_indexed_and_is_removed() {
+        let (root, outside, mut store) = setup();
+        std::fs::write(outside.path().join("secret.md"), "# S\nsecret").unwrap();
+        std::fs::write(root.path().join("x.md"), "# X\nreal").unwrap();
+        index_one(&mut store, "p", root.path(), "x.md").unwrap();
+        assert_eq!(count(&store, "p"), 1);
+        std::fs::remove_file(root.path().join("x.md")).unwrap();
+        symlink(outside.path().join("secret.md"), root.path().join("x.md")).unwrap();
+        index_one(&mut store, "p", root.path(), "x.md").unwrap();
+        assert_eq!(count(&store, "p"), 0);
+    }
+
+    #[test]
+    fn symlinked_directory_component_is_not_indexed() {
+        let (root, outside, mut store) = setup();
+        std::fs::write(outside.path().join("x.md"), "# S\nsecret").unwrap();
+        symlink(outside.path(), root.path().join("sub")).unwrap();
+        index_one(&mut store, "p", root.path(), "sub/x.md").unwrap();
+        assert_eq!(count(&store, "p"), 0);
+    }
 }

@@ -43,8 +43,9 @@ pub struct EmbedConfig {
     pub idle_timeout_secs: u64,
     /// Texts per request sent to the worker.
     pub batch_size: usize,
-    /// Minimum cosine similarity (0..1) for a semantic hit to be returned. Weaker
+    /// Minimum cosine similarity for a semantic hit to be returned. Weaker
     /// neighbours are dropped in semantic and hybrid search; text search is unaffected.
+    /// 0.2 suits potion-multilingual-128M; potion-base-8M scores differently, use about 0.3.
     pub min_similarity: f32,
 }
 
@@ -64,7 +65,10 @@ impl Default for Config {
 
 impl Default for ServerConfig {
     fn default() -> Self {
-        Self { bind: "127.0.0.1:8765".to_string(), token: None }
+        Self {
+            bind: "127.0.0.1:8765".to_string(),
+            token: None,
+        }
     }
 }
 
@@ -75,7 +79,7 @@ impl Default for EmbedConfig {
             model: "minishlab/potion-multilingual-128M".to_string(),
             idle_timeout_secs: 60,
             batch_size: 64,
-            min_similarity: 0.25,
+            min_similarity: 0.2,
         }
     }
 }
@@ -84,10 +88,12 @@ impl Config {
     pub fn load(explicit: Option<&Path>) -> Result<Self> {
         let path = match explicit {
             Some(p) => Some(p.to_path_buf()),
-            None => std::env::var_os("LESSMEMORY_CONFIG").map(PathBuf::from).or_else(|| {
-                let p = xdg_dir("XDG_CONFIG_HOME", ".config").join("lessmemory/config.toml");
-                p.exists().then_some(p)
-            }),
+            None => std::env::var_os("LESSMEMORY_CONFIG")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    let p = xdg_dir("XDG_CONFIG_HOME", ".config").join("lessmemory/config.toml");
+                    p.exists().then_some(p)
+                }),
         };
         let mut config: Config = match &path {
             Some(p) => {
@@ -107,7 +113,10 @@ impl Config {
             *dir = expand_tilde(dir);
         }
         if !config.projects.contains_key(&config.default_project) {
-            bail!("default_project '{}' is not listed under [projects]", config.default_project);
+            bail!(
+                "default_project '{}' is not listed under [projects]",
+                config.default_project
+            );
         }
         Ok(config)
     }
@@ -118,7 +127,9 @@ impl Config {
 
     /// Resolve an optional project name from a tool call to (name, root).
     pub fn project(&self, name: Option<&str>) -> Result<(&str, &Path)> {
-        let name = name.filter(|n| !n.is_empty()).unwrap_or(&self.default_project);
+        let name = name
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&self.default_project);
         match self.projects.get_key_value(name) {
             Some((k, v)) => Ok((k.as_str(), v.as_path())),
             None => bail!(
@@ -130,7 +141,9 @@ impl Config {
 }
 
 fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 fn xdg_dir(var: &str, fallback: &str) -> PathBuf {
