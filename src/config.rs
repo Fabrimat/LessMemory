@@ -104,11 +104,10 @@ impl Config {
             }
             None => Config::default(),
         };
-        if let Ok(token) = std::env::var("LESSMEMORY_TOKEN") {
-            config.server.token = Some(token);
-        }
-        // An empty or blank token means "no token", never "accept anything".
-        config.server.token = config.server.token.take().filter(|t| !t.trim().is_empty());
+        config.server.token = effective_token(
+            config.server.token.take(),
+            std::env::var("LESSMEMORY_TOKEN").ok(),
+        );
         config.data_dir = expand_tilde(&config.data_dir);
         for dir in config.projects.values_mut() {
             *dir = expand_tilde(dir);
@@ -161,21 +160,29 @@ fn expand_tilde(path: &Path) -> PathBuf {
     }
 }
 
+/// The token in effect: a non-blank `LESSMEMORY_TOKEN` overrides the config file,
+/// and an empty or blank value means "no token", never "accept anything". A blank
+/// environment variable (an unset shell variable, `Environment=LESSMEMORY_TOKEN=`)
+/// must not erase a token set in the file.
+fn effective_token(file: Option<String>, env: Option<String>) -> Option<String> {
+    let blank = |t: &String| t.trim().is_empty();
+    env.filter(|t| !blank(t)).or(file).filter(|t| !blank(t))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn empty_token_is_none() {
-        let dir = std::env::temp_dir().join(format!("lm-cfg-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
-        std::fs::write(&path, "[server]\ntoken = \"  \"\n").unwrap();
-        // LESSMEMORY_TOKEN is not set by the test harness.
-        if std::env::var_os("LESSMEMORY_TOKEN").is_none() {
-            let c = Config::load(Some(&path)).unwrap();
-            assert!(c.server.token.is_none());
-        }
-        std::fs::remove_dir_all(&dir).ok();
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(effective_token(s("  "), None), None);
+        assert_eq!(effective_token(s(""), s(" ")), None);
+        assert_eq!(effective_token(None, None), None);
+        // A blank environment variable keeps the file's token.
+        assert_eq!(effective_token(s("file"), s("")), s("file"));
+        assert_eq!(effective_token(s("file"), s("  ")), s("file"));
+        assert_eq!(effective_token(s("file"), s("env")), s("env"));
+        assert_eq!(effective_token(None, s("env")), s("env"));
     }
 }
