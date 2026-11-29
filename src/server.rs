@@ -7,13 +7,14 @@
 
 use std::convert::Infallible;
 use std::io::{BufRead, Write};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{AUTHORIZATION, CONTENT_TYPE, ORIGIN};
+use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -36,6 +37,10 @@ pub fn serve_http(engine: Arc<Engine>, bind: &str) -> Result<()> {
         .build()?;
     runtime.block_on(async move {
         let listener = bind_listener(bind).await?;
+        check_exposure(
+            listener.local_addr()?,
+            engine.config.server.token.as_deref(),
+        )?;
         eprintln!(
             "lessmemory: serving MCP on http://{}/mcp",
             listener.local_addr()?
@@ -45,6 +50,8 @@ pub fn serve_http(engine: Arc<Engine>, bind: &str) -> Result<()> {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("lessmemory: accept failed: {e}");
+                    // Back off so a persistent error (fd exhaustion) cannot spin.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
             };
@@ -73,7 +80,9 @@ async fn bind_listener(bind: &str) -> Result<TcpListener> {
         && std::env::var("LISTEN_PID").ok() == Some(std::process::id().to_string())
     {
         use std::os::fd::FromRawFd;
-        // SAFETY: systemd guarantees fd 3 is the listening socket it passed us.
+        // SAFETY: with LISTEN_PID matching, fd 3 is the descriptor systemd passed us
+        // and nothing else owns it. If it is not a TCP listener, later socket calls
+        // return errors (reported at startup); it is not memory-unsafe.
         let std_listener = unsafe { std::net::TcpListener::from_raw_fd(3) };
         std_listener.set_nonblocking(true)?;
         return Ok(TcpListener::from_std(std_listener)?);
@@ -81,6 +90,17 @@ async fn bind_listener(bind: &str) -> Result<TcpListener> {
     TcpListener::bind(bind)
         .await
         .with_context(|| format!("binding {bind}"))
+}
+
+/// Refuse to serve beyond loopback without a bearer token.
+fn check_exposure(addr: SocketAddr, token: Option<&str>) -> Result<()> {
+    if !addr.ip().is_loopback() && token.is_none() {
+        bail!(
+            "refusing to listen on {addr}: it is not a loopback address and no token is set; \
+             set server.token (or LESSMEMORY_TOKEN) or bind to 127.0.0.1"
+        );
+    }
+    Ok(())
 }
 
 async fn route(
@@ -100,9 +120,9 @@ async fn route(
                 "missing or wrong bearer token",
             ));
         }
-    } else if !origin_allowed(&req) {
-        // Without a token, refuse browser requests from foreign origins (DNS rebinding).
-        return Ok(plain(StatusCode::FORBIDDEN, "origin not allowed"));
+    } else if !local_request(&req) {
+        // Without a token, refuse foreign Host and Origin values (DNS rebinding).
+        return Ok(plain(StatusCode::FORBIDDEN, "host or origin not allowed"));
     }
 
     let path = req.uri().path().trim_end_matches('/');
@@ -124,10 +144,20 @@ async fn route(
 }
 
 async fn handle_post(engine: Arc<Engine>, req: Request<Incoming>) -> Response<Full<Bytes>> {
-    let body = match Limited::new(req.into_body(), MAX_BODY).collect().await {
-        Ok(b) => b.to_bytes(),
-        Err(_) => return plain(StatusCode::PAYLOAD_TOO_LARGE, "body too large"),
+    // The timer lives only while a body is being read.
+    let read = tokio::time::timeout(
+        Duration::from_secs(30),
+        Limited::new(req.into_body(), MAX_BODY).collect(),
+    );
+    let body = match read.await {
+        Ok(Ok(b)) => b.to_bytes(),
+        Ok(Err(_)) => return plain(StatusCode::PAYLOAD_TOO_LARGE, "body too large"),
+        Err(_) => return plain(StatusCode::REQUEST_TIMEOUT, "body read timed out"),
     };
+    // Refuse arrays before parsing so a huge batch costs nothing.
+    if body.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[') {
+        return json_response(StatusCode::BAD_REQUEST, batch_error().to_string());
+    }
     let message: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
@@ -138,46 +168,72 @@ async fn handle_post(engine: Arc<Engine>, req: Request<Incoming>) -> Response<Fu
             return json_response(StatusCode::BAD_REQUEST, err.to_string());
         }
     };
-    let reply = tokio::task::spawn_blocking(move || match &message {
-        Value::Array(batch) => {
-            let out: Vec<Value> = batch
-                .iter()
-                .filter_map(|m| mcp::handle(&engine, m))
-                .collect();
-            (!out.is_empty()).then_some(Value::Array(out))
-        }
-        single => mcp::handle(&engine, single),
-    })
-    .await;
+    if message.is_array() {
+        return json_response(StatusCode::BAD_REQUEST, batch_error().to_string());
+    }
+    let reply = tokio::task::spawn_blocking(move || mcp::handle(&engine, &message)).await;
     match reply {
         Ok(Some(v)) => json_response(StatusCode::OK, v.to_string()),
         Ok(None) => plain(StatusCode::ACCEPTED, ""),
-        Err(_) => plain(StatusCode::INTERNAL_SERVER_ERROR, "handler panicked"),
+        // Release builds use panic = "abort", so this only fires for a cancelled task.
+        Err(_) => plain(StatusCode::INTERNAL_SERVER_ERROR, "handler failed"),
     }
 }
 
-fn origin_allowed(req: &Request<Incoming>) -> bool {
-    let Some(origin) = req.headers().get(ORIGIN).and_then(|v| v.to_str().ok()) else {
-        return true; // non-browser clients do not send Origin
-    };
-    let host = origin
-        .split("://")
-        .nth(1)
-        .unwrap_or("")
-        .split(['/', ':'])
-        .next()
-        .unwrap_or("");
-    let host = if origin.contains("://[") {
-        origin
-            .split("://")
-            .nth(1)
-            .and_then(|r| r.split(']').next())
-            .map(|h| h.trim_start_matches('['))
-            .unwrap_or("")
+/// JSON-RPC batching was removed from MCP (2025-06-18); arrays are refused.
+fn batch_error() -> Value {
+    serde_json::json!({
+        "jsonrpc": "2.0", "id": null,
+        "error": { "code": -32600, "message": "batching not supported" }
+    })
+}
+
+/// `localhost`, `127.0.0.1` or `[::1]`, with an optional numeric `:port`.
+fn local_authority(a: &str) -> bool {
+    let (host, port) = if let Some(rest) = a.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((h, p)) => (h, p),
+            None => return false,
+        }
     } else {
-        host
+        match a.find(':') {
+            Some(i) => (&a[..i], &a[i..]),
+            None => (a, ""),
+        }
     };
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
+    let host_ok = if a.starts_with('[') {
+        host == "::1"
+    } else {
+        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+    };
+    let port_ok = port.is_empty()
+        || port.strip_prefix(':').is_some_and(|d| {
+            !d.is_empty() && d.len() <= 5 && d.bytes().all(|b| b.is_ascii_digit())
+        });
+    host_ok && port_ok
+}
+
+fn origin_ok(origin: &str) -> bool {
+    origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .is_some_and(local_authority)
+}
+
+/// Non-browser clients send no Origin; a Host header is required to be local.
+fn local_request(req: &Request<Incoming>) -> bool {
+    let host_ok = match req.headers().get(HOST) {
+        Some(h) => h.to_str().is_ok_and(local_authority),
+        None => req
+            .uri()
+            .authority()
+            .is_none_or(|a| local_authority(a.as_str())),
+    };
+    let origin_good = match req.headers().get(ORIGIN) {
+        Some(o) => o.to_str().is_ok_and(origin_ok),
+        None => true,
+    };
+    host_ok && origin_good
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -209,14 +265,13 @@ pub fn serve_stdio(engine: Arc<Engine>) -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
+        if line.trim_start().starts_with('[') {
+            writeln!(stdout, "{}", batch_error())?;
+            stdout.flush()?;
+            continue;
+        }
         let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(Value::Array(batch)) => {
-                let out: Vec<Value> = batch
-                    .iter()
-                    .filter_map(|m| mcp::handle(&engine, m))
-                    .collect();
-                (!out.is_empty()).then_some(Value::Array(out))
-            }
+            Ok(Value::Array(_)) => Some(batch_error()),
             Ok(msg) => mcp::handle(&engine, &msg),
             Err(e) => Some(serde_json::json!({
                 "jsonrpc": "2.0", "id": null,
@@ -229,4 +284,81 @@ pub fn serve_stdio(engine: Arc<Engine>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_table() {
+        for ok in [
+            "http://localhost",
+            "http://localhost:3000",
+            "https://127.0.0.1:8765",
+            "http://[::1]",
+            "http://[::1]:80",
+        ] {
+            assert!(origin_ok(ok), "{ok}");
+        }
+        for bad in [
+            "null",
+            "",
+            "http://[::1].evil.com",
+            "evil://localhost",
+            "http://localhost.evil.com",
+            "http://localhost:80.evil.com",
+            "http://localhost:",
+            "http://localhost/",
+            "http://localhost@evil.com",
+            "http://evil.com",
+            "ftp://localhost",
+            "http://127.0.0.1.evil.com",
+            "http://[::1",
+        ] {
+            assert!(!origin_ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn host_table() {
+        for ok in [
+            "localhost",
+            "LOCALHOST:80",
+            "localhost:8765",
+            "127.0.0.1:1",
+            "[::1]:8765",
+        ] {
+            assert!(local_authority(ok), "{ok}");
+        }
+        for bad in [
+            "evil.com",
+            "localhost.evil.com:80",
+            "10.0.0.1:8765",
+            "[::2]",
+            "localhost:abc",
+        ] {
+            assert!(!local_authority(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn exposure_needs_token() {
+        let lo: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let lo6: SocketAddr = "[::1]:1".parse().unwrap();
+        let any: SocketAddr = "0.0.0.0:1".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.5:1".parse().unwrap();
+        assert!(check_exposure(lo, None).is_ok());
+        assert!(check_exposure(lo6, None).is_ok());
+        assert!(check_exposure(any, None).is_err());
+        assert!(check_exposure(lan, None).is_err());
+        assert!(check_exposure(any, Some("t")).is_ok());
+    }
+
+    #[test]
+    fn batch_is_rejected_with_32600() {
+        let e = batch_error();
+        assert_eq!(e["error"]["code"], -32600);
+        assert_eq!(e["error"]["message"], "batching not supported");
+    }
 }

@@ -65,12 +65,20 @@ pub fn scan(store: &mut Store, project: &str, root: &Path, rebuild: bool) -> Res
         if !is_note_path(&rel) {
             continue;
         }
-        let meta = entry.metadata()?;
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(err) => {
+                eprintln!("lessmemory: skipping {rel}: {err}");
+                continue;
+            }
+        };
         let (mtime, size) = stamp(&meta);
         match known.remove(&rel) {
             Some((m, s, _)) if !rebuild && m == mtime && s == size => report.unchanged += 1,
             Some((_, _, old_sum)) => {
-                let bytes = std::fs::read(entry.path())?;
+                let Some(bytes) = read_for_scan(entry.path(), &rel) else {
+                    continue;
+                };
                 let sum = checksum(&bytes);
                 if !rebuild && sum == old_sum {
                     // Touched but identical: refresh the stamp only.
@@ -85,7 +93,9 @@ pub fn scan(store: &mut Store, project: &str, root: &Path, rebuild: bool) -> Res
                 }
             }
             None => {
-                let bytes = std::fs::read(entry.path())?;
+                let Some(bytes) = read_for_scan(entry.path(), &rel) else {
+                    continue;
+                };
                 let sum = checksum(&bytes);
                 index_bytes(store, project, &rel, &bytes, &sum, mtime, size)?;
                 report.added += 1;
@@ -99,9 +109,22 @@ pub fn scan(store: &mut Store, project: &str, root: &Path, rebuild: bool) -> Res
     Ok(report)
 }
 
+/// Read one file during a scan; an unreadable one is logged and skipped so a
+/// single bad note cannot abort indexing of the rest.
+fn read_for_scan(path: &Path, rel: &str) -> Option<Vec<u8>> {
+    match std::fs::read(path) {
+        Ok(b) => Some(b),
+        Err(err) => {
+            eprintln!("lessmemory: skipping {rel}: {err}");
+            None
+        }
+    }
+}
+
 /// Read a note without following symlinks: the final component is opened with
-/// O_NOFOLLOW, ancestors must resolve inside the project root, and only regular
-/// files qualify. Returns None for anything else (missing, link, directory, escape).
+/// O_NOFOLLOW (and O_NONBLOCK, so a FIFO cannot hang the open), ancestors must
+/// resolve inside the project root, and only regular files qualify. Returns None
+/// for anything else (missing, link, directory, escape).
 pub fn read_regular(root: &Path, rel: &str) -> Option<(Vec<u8>, std::fs::Metadata)> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
@@ -109,7 +132,7 @@ pub fn read_regular(root: &Path, rel: &str) -> Option<(Vec<u8>, std::fs::Metadat
     let full = crate::paths::contained(root, rel).ok()?;
     let mut file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&full)
         .ok()?;
     let meta = file.metadata().ok()?;
@@ -207,5 +230,30 @@ mod tests {
         symlink(outside.path(), root.path().join("sub")).unwrap();
         index_one(&mut store, "p", root.path(), "sub/x.md").unwrap();
         assert_eq!(count(&store, "p"), 0);
+    }
+
+    #[test]
+    fn fifo_named_md_does_not_hang() {
+        let (root, _o, mut store) = setup();
+        let fifo = std::ffi::CString::new(root.path().join("p.md").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        index_one(&mut store, "p", root.path(), "p.md").unwrap();
+        assert_eq!(count(&store, "p"), 0);
+    }
+
+    #[test]
+    fn unreadable_note_is_skipped_by_scan() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, _o, mut store) = setup();
+        std::fs::write(root.path().join("good.md"), "# G\nfine").unwrap();
+        let bad = root.path().join("bad.md");
+        std::fs::write(&bad, "# B\nsecret").unwrap();
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&bad).is_ok() {
+            return; // running as root: mode 000 is readable
+        }
+        let report = scan(&mut store, "p", root.path(), false).unwrap();
+        assert_eq!(report.added, 1);
+        assert_eq!(count(&store, "p"), 1);
     }
 }

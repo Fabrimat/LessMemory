@@ -2,7 +2,12 @@
 //!
 //! One `Engine` is shared by the HTTP server, the stdio server and the CLI. The
 //! store sits behind a mutex: requests are short and serialized, which keeps the
-//! single SQLite writer simple and avoids any connection pool.
+//! single SQLite writer simple and avoids any connection pool. Operations that read
+//! a note and write it back (write, edit, move, delete) additionally hold a write
+//! lock for their whole duration so concurrent edits cannot overwrite each other.
+//! The same operations also take an advisory file lock in the data directory, so
+//! separate processes (the daemon and CLI calls) are serialized too.
+//! Lock order: in-process write lock, then file lock, then the store lock.
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -23,6 +28,8 @@ use crate::store::{NoteRow, Store};
 pub struct Engine {
     pub config: Config,
     store: Mutex<Store>,
+    write_lock: Mutex<()>,
+    lock_file: std::fs::File,
     embedder: Mutex<Embedder>,
     kick: Mutex<Option<Sender<()>>>,
 }
@@ -67,13 +74,43 @@ pub struct Written {
     pub created: bool,
 }
 
+/// Holds the file lock and the in-process write lock; drops the file lock first.
+struct WriteGuard<'a> {
+    file: &'a std::fs::File,
+    _thread: MutexGuard<'a, ()>,
+}
+
+impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor is valid for the lifetime of the borrowed file.
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
 impl Engine {
     pub fn open(config: Config) -> Result<Arc<Self>> {
         let store = Store::open(&config.db_path())?;
+        let lock_path = config.data_dir.join("write.lock");
+        let lock_file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .custom_flags(libc::O_CLOEXEC)
+                .open(&lock_path)
+                .with_context(|| format!("opening {}", lock_path.display()))?
+        };
         let embedder = Embedder::new(config.embed.clone());
         Ok(Arc::new(Engine {
             config,
             store: Mutex::new(store),
+            write_lock: Mutex::new(()),
+            lock_file,
             embedder: Mutex::new(embedder),
             kick: Mutex::new(None),
         }))
@@ -81,6 +118,30 @@ impl Engine {
 
     pub fn store(&self) -> MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Serialize read-modify-write operations. Both locks are needed: the mutex
+    /// orders threads of this process, the flock orders other processes using the
+    /// same data directory (each Engine holds its own file descriptor, and flock
+    /// locks belong to the open file description). Released in reverse order.
+    fn write_guard(&self) -> Result<WriteGuard<'_>> {
+        use std::os::fd::AsRawFd;
+        let thread = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let fd = self.lock_file.as_raw_fd();
+        loop {
+            // SAFETY: fd is a valid open descriptor owned by self for this call.
+            if unsafe { libc::flock(fd, libc::LOCK_EX) } == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(anyhow!("locking the data directory: {err}"));
+            }
+        }
+        Ok(WriteGuard {
+            file: &self.lock_file,
+            _thread: thread,
+        })
     }
 
     // --- Indexing -------------------------------------------------------------------
@@ -209,6 +270,7 @@ impl Engine {
     pub fn search(&self, args: &SearchArgs) -> Result<Vec<search::Hit>> {
         let (project, _) = self.config.project(args.project.as_deref())?;
         let limit = args.limit.unwrap_or(10).clamp(1, 50);
+        let auto = args.mode.as_deref().unwrap_or("auto") == "auto";
         let mode = match args.mode.as_deref().unwrap_or("auto") {
             "text" => Mode::Text,
             "semantic" => Mode::Semantic,
@@ -229,10 +291,18 @@ impl Engine {
         if mode == Mode::Text {
             return Ok(text_hits);
         }
-        let vector = {
+        let embedded = {
             let mut e = self.embedder.lock().unwrap_or_else(|e| e.into_inner());
-            let (_, mut v) = e.embed(std::slice::from_ref(&args.query))?;
-            v.pop().ok_or_else(|| anyhow!("no query vector returned"))?
+            e.embed(std::slice::from_ref(&args.query))
+                .and_then(|(_, mut v)| v.pop().ok_or_else(|| anyhow!("no query vector returned")))
+        };
+        let vector = match embedded {
+            Ok(v) => v,
+            Err(e) if auto => {
+                eprintln!("lessmemory: semantic search unavailable, using text only: {e:#}");
+                return Ok(text_hits);
+            }
+            Err(e) => return Err(e),
         };
         let sem = search::semantic(
             &self.store(),
@@ -275,6 +345,7 @@ impl Engine {
             }
         };
         let full = paths::contained(root, &rel)?;
+        let _write = self.write_guard()?;
         let exists = full.exists();
         if exists && !args.overwrite {
             bail!("{rel} already exists; read it and use edit, or pass overwrite=true");
@@ -294,7 +365,8 @@ impl Engine {
 
     pub fn edit(&self, args: &EditArgs) -> Result<Written> {
         let (project, root) = self.config.project(args.project.as_deref())?;
-        let row = self.find(project, &args.identifier)?;
+        let _write = self.write_guard()?;
+        let row = self.find_unique(project, &args.identifier)?;
         let full = paths::contained(root, &row.path)?;
         let current = std::fs::read_to_string(&full)?;
         let current_sum = checksum(current.as_bytes());
@@ -320,7 +392,8 @@ impl Engine {
 
     pub fn delete(&self, identifier: &str, project: Option<&str>) -> Result<String> {
         let (project, root) = self.config.project(project)?;
-        let row = self.find(project, identifier)?;
+        let _write = self.write_guard()?;
+        let row = self.find_unique(project, identifier)?;
         let full = paths::contained(root, &row.path)?;
         std::fs::remove_file(&full).with_context(|| format!("deleting {}", row.path))?;
         self.store().remove(project, &row.path)?;
@@ -334,7 +407,8 @@ impl Engine {
         project: Option<&str>,
     ) -> Result<String> {
         let (project, root) = self.config.project(project)?;
-        let row = self.find(project, identifier)?;
+        let _write = self.write_guard()?;
+        let row = self.find_unique(project, identifier)?;
         let dest = if destination.ends_with(".md") {
             paths::relative_note_path(destination)?
         } else {
@@ -417,7 +491,10 @@ impl Engine {
 
     pub fn recent(&self, project: Option<&str>, days: u64, limit: usize) -> Result<Vec<NoteRow>> {
         let (project, _) = self.config.project(project)?;
-        let since = now_millis() - (days as i64) * 86_400_000;
+        let span = i64::try_from(days)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(86_400_000);
+        let since = now_millis().saturating_sub(span);
         self.store().recent(project, since, limit.clamp(1, 100))
     }
 
@@ -453,6 +530,12 @@ impl Engine {
                 "worker_running": running,
             },
         }))
+    }
+
+    fn find_unique(&self, project: &str, identifier: &str) -> Result<NoteRow> {
+        self.store()
+            .resolve_unique(project, identifier)?
+            .ok_or_else(|| anyhow!("no note '{identifier}' in project '{project}'; try search"))
     }
 
     fn find(&self, project: &str, identifier: &str) -> Result<NoteRow> {
@@ -592,6 +675,8 @@ pub fn now_millis() -> i64 {
 /// make the resting RSS track the busiest moment rather than the current need.
 fn release_heap() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: glibc's malloc_trim takes no pointers and only returns memory that
+    // is already free to the kernel; it is safe to call at any point.
     unsafe {
         libc::malloc_trim(0);
     }
@@ -662,5 +747,122 @@ mod tests {
     fn file_names_are_safe() {
         assert_eq!(file_name("A/B: c?"), "A B c");
         assert_eq!(file_name("../.."), "untitled");
+    }
+
+    fn test_engine(root: &std::path::Path, data: &std::path::Path) -> Arc<Engine> {
+        let mut config = Config::default();
+        config.projects.clear();
+        config.projects.insert("p".into(), root.to_path_buf());
+        config.default_project = "p".into();
+        config.data_dir = data.to_path_buf();
+        Engine::open(config).unwrap()
+    }
+
+    fn write_note(engine: &Engine, title: &str, path: &str) {
+        engine
+            .write(&WriteArgs {
+                title: title.into(),
+                content: "body".into(),
+                path: Some(path.into()),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn concurrent_appends_are_not_lost() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let engine = test_engine(root.path(), data.path());
+        write_note(&engine, "Log", "log.md");
+        let n = 32;
+        let handles: Vec<_> = (0..n)
+            .map(|i| {
+                let engine = engine.clone();
+                std::thread::spawn(move || {
+                    engine
+                        .edit(&EditArgs {
+                            identifier: "log.md".into(),
+                            operation: "append".into(),
+                            content: format!("line-{i}"),
+                            ..Default::default()
+                        })
+                        .unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let text = std::fs::read_to_string(root.path().join("log.md")).unwrap();
+        for i in 0..n {
+            assert!(
+                text.lines().any(|l| l == format!("line-{i}")),
+                "lost line-{i}"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_appends_across_engines_are_not_lost() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let a = test_engine(root.path(), data.path());
+        let b = test_engine(root.path(), data.path());
+        write_note(&a, "Log", "log.md");
+        let n = 24;
+        let handles: Vec<_> = (0..n)
+            .map(|i| {
+                let engine = if i % 2 == 0 { a.clone() } else { b.clone() };
+                std::thread::spawn(move || {
+                    engine
+                        .edit(&EditArgs {
+                            identifier: "log.md".into(),
+                            operation: "append".into(),
+                            content: format!("line-{i}"),
+                            ..Default::default()
+                        })
+                        .unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let text = std::fs::read_to_string(root.path().join("log.md")).unwrap();
+        for i in 0..n {
+            assert!(
+                text.lines().any(|l| l == format!("line-{i}")),
+                "lost line-{i}"
+            );
+        }
+    }
+
+    #[test]
+    fn destructive_ops_reject_ambiguous_identifier() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let engine = test_engine(root.path(), data.path());
+        write_note(&engine, "Notes", "a/one.md");
+        write_note(&engine, "Notes", "b/two.md");
+        let err = engine.delete("Notes", None).unwrap_err().to_string();
+        assert!(
+            err.contains("a/one.md") && err.contains("b/two.md"),
+            "{err}"
+        );
+        assert!(engine.move_note("Notes", "c", None).is_err());
+        let edit = EditArgs {
+            identifier: "Notes".into(),
+            operation: "append".into(),
+            content: "x".into(),
+            ..Default::default()
+        };
+        assert!(engine.edit(&edit).is_err());
+        assert!(root.path().join("a/one.md").exists());
+        assert!(root.path().join("b/two.md").exists());
+        // An exact path still works, and read keeps best-match behaviour.
+        assert!(engine.read("Notes", None).is_ok());
+        assert_eq!(engine.delete("a/one.md", None).unwrap(), "a/one.md");
+        assert!(!root.path().join("a/one.md").exists());
     }
 }

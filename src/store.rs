@@ -6,7 +6,6 @@
 //! OS page cache rather than from this process's heap.
 
 use std::path::Path;
-use std::sync::Once;
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -54,21 +53,36 @@ pub struct PendingChunk {
     pub text: String,
 }
 
-fn register_vec() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| unsafe {
-        // sqlite-vec is compiled into the binary; registering it as an auto-extension
-        // makes `vec0` available on every connection opened afterwards.
-        #[allow(clippy::missing_transmute_annotations)]
-        rusqlite::ffi::sqlite3_auto_extension(Some(std::mem::transmute(
-            sqlite_vec::sqlite3_vec_init as *const (),
-        )));
-    });
+/// Register sqlite-vec as an auto-extension once; returns the SQLite result code.
+fn register_vec() -> i32 {
+    static ONCE: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *ONCE.get_or_init(|| {
+        // The sqlite-vec crate declares its entry point as `fn()`, but the C symbol
+        // is a standard extension entry point: (db, error message out, api routines)
+        // returning an int. That is exactly the signature rusqlite's binding of
+        // sqlite3_auto_extension expects, so the pointer is cast to that type.
+        type Entry = unsafe extern "C" fn(
+            *mut rusqlite::ffi::sqlite3,
+            *mut *mut std::ffi::c_char,
+            *const rusqlite::ffi::sqlite3_api_routines,
+        ) -> std::ffi::c_int;
+        // SAFETY: the pointer is the address of a statically linked function whose
+        // real C signature is `Entry`; sqlite3_auto_extension is safe to call at any
+        // time and the registration only affects connections opened afterwards.
+        unsafe {
+            let entry: Entry =
+                std::mem::transmute::<*const (), Entry>(sqlite_vec::sqlite3_vec_init as *const ());
+            rusqlite::ffi::sqlite3_auto_extension(Some(entry))
+        }
+    })
 }
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        register_vec();
+        let rc = register_vec();
+        if rc != rusqlite::ffi::SQLITE_OK {
+            anyhow::bail!("registering sqlite-vec failed (sqlite error code {rc})");
+        }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("creating data dir {}", dir.display()))?;
@@ -83,7 +97,10 @@ impl Store {
     /// A read-only handle for short-lived processes (hooks, CLI search) that must
     /// never block or race the daemon's writer.
     pub fn open_readonly(path: &Path) -> Result<Self> {
-        register_vec();
+        let rc = register_vec();
+        if rc != rusqlite::ffi::SQLITE_OK {
+            anyhow::bail!("registering sqlite-vec failed (sqlite error code {rc})");
+        }
         let conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -92,6 +109,15 @@ impl Store {
         conn.busy_timeout(std::time::Duration::from_secs(2))?;
         conn.pragma_update(None, "cache_size", -512)?;
         Ok(Store { conn })
+    }
+
+    /// Write transactions start IMMEDIATE: a deferred one that reads first and then
+    /// writes fails at once with SQLITE_BUSY_SNAPSHOT in WAL mode if another process
+    /// committed in between, ignoring the busy timeout. Taking the write lock up
+    /// front makes a competing writer wait instead.
+    fn write_tx(&mut self) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+        self.conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
     }
 
     fn migrate(&self) -> Result<()> {
@@ -189,7 +215,7 @@ impl Store {
         mtime: i64,
         size: i64,
     ) -> Result<i64> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         let tags_json = serde_json::to_string(&note.tags)?;
         let meta_json = serde_json::to_string(&note.meta)?;
         let existing: Option<i64> = tx
@@ -281,7 +307,7 @@ impl Store {
     }
 
     pub fn remove(&mut self, project: &str, path: &str) -> Result<bool> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         let id: Option<i64> = tx
             .query_row(
                 "SELECT id FROM notes WHERE project = ?1 AND path = ?2",
@@ -324,6 +350,51 @@ impl Store {
             )
             .optional()?;
         Ok(row)
+    }
+
+    /// Like `resolve`, for operations that change or remove a note: an exact path
+    /// wins; otherwise the identifier must match a single note by permalink or
+    /// title, and an ambiguous one is an error listing the candidate paths.
+    pub fn resolve_unique(&self, project: &str, identifier: &str) -> Result<Option<NoteRow>> {
+        let ident = identifier
+            .trim()
+            .trim_start_matches("memory://")
+            .trim_matches('/');
+        let with_ext = if ident.ends_with(".md") {
+            ident.to_string()
+        } else {
+            format!("{ident}.md")
+        };
+        let by_path = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {NOTE_COLS} FROM notes WHERE project = ?1 AND (path = ?2 OR path = ?3)
+                     ORDER BY (path = ?2) DESC LIMIT 1"
+                ),
+                params![project, ident, with_ext],
+                note_row,
+            )
+            .optional()?;
+        if by_path.is_some() {
+            return Ok(by_path);
+        }
+        let slug = crate::note::slugify_path(ident.trim_end_matches(".md"));
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {NOTE_COLS} FROM notes WHERE project = ?1 AND
+             (permalink = ?2 OR title = ?3 COLLATE NOCASE) ORDER BY path LIMIT 10"
+        ))?;
+        let mut rows: Vec<NoteRow> = stmt
+            .query_map(params![project, slug, ident], note_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        if rows.len() > 1 {
+            let paths: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
+            anyhow::bail!(
+                "'{identifier}' matches several notes ({}); use the exact path",
+                paths.join(", ")
+            );
+        }
+        Ok(rows.pop())
     }
 
     pub fn recent(&self, project: &str, since: i64, limit: usize) -> Result<Vec<NoteRow>> {
@@ -413,7 +484,7 @@ impl Store {
         if current == wanted && has_table {
             return Ok(());
         }
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         tx.execute_batch("DROP TABLE IF EXISTS chunk_vec; UPDATE chunks SET embedded = 0;")?;
         tx.execute_batch(&format!(
             "CREATE VIRTUAL TABLE chunk_vec USING vec0(embedding float[{dim}] distance_metric=cosine)"
@@ -463,7 +534,7 @@ impl Store {
     /// Store vectors for chunks. Chunks deleted meanwhile (the file changed while the
     /// worker was busy) are skipped: their replacements are already queued.
     pub fn store_vectors(&mut self, items: &[(i64, Vec<f32>)]) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self.write_tx()?;
         {
             let mut alive = tx.prepare_cached("SELECT 1 FROM chunks WHERE id = ?1")?;
             let mut del = tx.prepare_cached("DELETE FROM chunk_vec WHERE rowid = ?1")?;

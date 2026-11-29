@@ -56,12 +56,8 @@ pub fn start(engine: Arc<Engine>) -> Result<notify::RecommendedWatcher> {
                     let Some((project, rel)) = locate(&roots, &path) else {
                         continue;
                     };
-                    if rel
-                        .rsplit('/')
-                        .next()
-                        .is_some_and(|name| name.starts_with('.'))
-                    {
-                        continue; // our temp files, editor swap files, .git
+                    if is_hidden(&rel) {
+                        continue; // our temp files, editor swap files, .git and its contents
                     }
                     if rel.ends_with(".md") {
                         if let Err(e) = engine.file_changed(&project, &rel) {
@@ -84,6 +80,11 @@ pub fn start(engine: Arc<Engine>) -> Result<notify::RecommendedWatcher> {
     Ok(watcher)
 }
 
+/// True when any segment of a project-relative path is hidden.
+fn is_hidden(rel: &str) -> bool {
+    rel.split('/').any(|seg| seg.starts_with('.'))
+}
+
 fn collect(event: notify::Result<notify::Event>, into: &mut BTreeSet<PathBuf>) {
     let Ok(event) = event else { return };
     if matches!(event.kind, EventKind::Access(_)) {
@@ -97,4 +98,19 @@ fn locate(roots: &[(String, PathBuf)], path: &std::path::Path) -> Option<(String
         let rel = path.strip_prefix(root).ok()?.to_str()?.replace('\\', "/");
         Some((name.clone(), rel))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_in_any_segment() {
+        assert!(is_hidden(".git/objects/ab/cdef"));
+        assert!(is_hidden(".git/index.lock"));
+        assert!(is_hidden("a/.hidden/b.md"));
+        assert!(is_hidden("a/.b.md.1.2.lessmemory-tmp"));
+        assert!(!is_hidden("a/b.md"));
+        assert!(!is_hidden("a"));
+    }
 }

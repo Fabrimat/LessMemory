@@ -61,7 +61,7 @@ main = "~/memory"
 
 [server]
 bind = "127.0.0.1:8765"
-# token = "..."     # bearer token; set it if you bind beyond loopback
+# token = "..."     # bearer token; required if you bind beyond loopback
 
 [embed]
 enabled = true
@@ -135,9 +135,12 @@ The note syntax (facts, links, sections) is described in
 
 ## Security
 
-- Binds to loopback by default. Set `server.token` (or `LESSMEMORY_TOKEN`)
-  before exposing it on a network; requests must then send `Authorization: Bearer`.
-- Without a token, browser requests from non-local origins are refused.
+- Binds to loopback by default. Binding to any non-loopback address (including
+  socket activation) without `server.token` (or `LESSMEMORY_TOKEN`) is refused at
+  startup; requests must then send `Authorization: Bearer`. An empty token counts as unset.
+- Without a token, requests whose `Host` or `Origin` is not localhost, 127.0.0.1 or
+  [::1] are refused (DNS rebinding defense).
+- JSON-RPC batch arrays are rejected (batching was removed from MCP).
 - Every path from a tool call is validated: no absolute paths, no `..`, no hidden
   segments, no symlink escapes, `.md` only. Writes are atomic.
 

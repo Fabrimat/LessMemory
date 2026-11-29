@@ -28,7 +28,8 @@ pub struct Config {
 pub struct ServerConfig {
     /// Address for the HTTP MCP endpoint. Loopback by default on purpose.
     pub bind: String,
-    /// Optional bearer token; when set, every HTTP request must carry it.
+    /// Optional bearer token; when set, every HTTP request must carry it. Empty
+    /// counts as unset. Required to bind to any non-loopback address.
     pub token: Option<String>,
 }
 
@@ -103,11 +104,11 @@ impl Config {
             }
             None => Config::default(),
         };
-        if let Ok(token) = std::env::var("LESSMEMORY_TOKEN")
-            && !token.is_empty()
-        {
+        if let Ok(token) = std::env::var("LESSMEMORY_TOKEN") {
             config.server.token = Some(token);
         }
+        // An empty or blank token means "no token", never "accept anything".
+        config.server.token = config.server.token.take().filter(|t| !t.trim().is_empty());
         config.data_dir = expand_tilde(&config.data_dir);
         for dir in config.projects.values_mut() {
             *dir = expand_tilde(dir);
@@ -157,5 +158,24 @@ fn expand_tilde(path: &Path) -> PathBuf {
     match path.strip_prefix("~") {
         Ok(rest) => home().join(rest),
         Err(_) => path.to_path_buf(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_token_is_none() {
+        let dir = std::env::temp_dir().join(format!("lm-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[server]\ntoken = \"  \"\n").unwrap();
+        // LESSMEMORY_TOKEN is not set by the test harness.
+        if std::env::var_os("LESSMEMORY_TOKEN").is_none() {
+            let c = Config::load(Some(&path)).unwrap();
+            assert!(c.server.token.is_none());
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

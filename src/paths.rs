@@ -70,17 +70,51 @@ pub fn contained(root: &Path, rel: &str) -> Result<PathBuf> {
 }
 
 /// Write via a temporary file and rename, so readers never observe a half-written
-/// note and a crash leaves either the old or the new content.
+/// note. The temporary file is created exclusively (never following a symlink),
+/// flushed to disk before the rename, and the directory entry is synced after it,
+/// so a crash leaves either the old or the new content. An existing file's
+/// permission bits are kept.
 pub fn atomic_write(path: &Path, content: &str) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(dir)?;
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("note");
-    let tmp = path.with_file_name(format!(".{file_name}.lessmemory-tmp"));
-    std::fs::write(&tmp, content)?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    let tmp = dir.join(format!(
+        ".{file_name}.{}.{}.lessmemory-tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mode = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.permissions().mode() & 0o7777);
+    let written = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        if let Some(mode) = mode {
+            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
+    }
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
     }
     Ok(())
 }
@@ -108,5 +142,42 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), root.path().join("link")).unwrap();
         assert!(contained(root.path(), "link/x.md").is_err());
         assert!(contained(root.path(), "fine/x.md").is_ok());
+    }
+
+    #[test]
+    fn atomic_write_ignores_planted_symlink() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("victim");
+        std::fs::write(&target, "untouched").unwrap();
+        // Old fixed temp name, plus a few that a guess might hit.
+        symlink(&target, root.path().join(".n.md.lessmemory-tmp")).unwrap();
+        for pid in 0..3 {
+            symlink(
+                &target,
+                root.path()
+                    .join(format!(".n.md.{}.{pid}.lessmemory-tmp", std::process::id())),
+            )
+            .unwrap();
+        }
+        let note = root.path().join("n.md");
+        atomic_write(&note, "hello").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+        assert!(!std::fs::symlink_metadata(&note).unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "hello");
+    }
+
+    #[test]
+    fn atomic_write_preserves_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let note = root.path().join("n.md");
+        std::fs::write(&note, "a").unwrap();
+        std::fs::set_permissions(&note, std::fs::Permissions::from_mode(0o600)).unwrap();
+        atomic_write(&note, "b").unwrap();
+        let mode = std::fs::metadata(&note).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "b");
     }
 }

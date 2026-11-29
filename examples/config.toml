@@ -8,7 +8,7 @@ main = "~/memory"
 
 [server]
 bind = "127.0.0.1:8765"
-# token = "change-me"   # or set LESSMEMORY_TOKEN; required if you bind beyond loopback
+# token = "change-me"   # or set LESSMEMORY_TOKEN; required (startup is refused without it) if you bind beyond loopback
 
 [embed]
 enabled = true

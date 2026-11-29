@@ -39,7 +39,7 @@ for _ in $(seq 50); do curl -sf "http://127.0.0.1:$PORT/health" >/dev/null && br
 field() { awk -v k="$1:" '$1==k {print $2}' "/proc/$PID/status"; }
 rss_mb() { echo "scale=1; $(field VmRSS) / 1024" | bc; }
 hwm_mb() { echo "scale=1; $(field VmHWM) / 1024" | bc; }
-ctx() { echo $(( $(field voluntary_ctxt_switches) + $(field nonvoluntary_ctxt_switches) )); }
+ctx() { cat /proc/$PID/task/*/status 2>/dev/null | awk '/ctxt_switches:/ {n += $2} END {print n + 0}'; }
 ticks() { awk '{print $14 + $15}' "/proc/$PID/stat"; }
 
 call() {
