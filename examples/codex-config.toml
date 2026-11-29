@@ -1,0 +1,5 @@
+# Add to ~/.codex/config.toml
+[mcp_servers.lessmemory]
+url = "http://127.0.0.1:8765/mcp"
+# Let agents write notes without an approval prompt for every call.
+default_tools_approval_mode = "approve"

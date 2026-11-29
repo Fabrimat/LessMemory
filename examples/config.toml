@@ -1,0 +1,18 @@
+# ~/.config/lessmemory/config.toml
+default_project = "main"
+# data_dir = "~/.local/share/lessmemory"   # derived index, safe to delete
+
+[projects]
+main = "~/memory"
+# work = "~/notes/work"
+
+[server]
+bind = "127.0.0.1:8765"
+# token = "change-me"   # or set LESSMEMORY_TOKEN; required if you bind beyond loopback
+
+[embed]
+enabled = true
+# Any Model2Vec model on Hugging Face, or a local directory.
+model = "minishlab/potion-multilingual-128M"
+idle_timeout_secs = 60
+batch_size = 64

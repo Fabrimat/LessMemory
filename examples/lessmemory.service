@@ -1,0 +1,20 @@
+# systemd user unit: ~/.config/systemd/user/lessmemory.service
+#   systemctl --user daemon-reload && systemctl --user enable --now lessmemory
+[Unit]
+Description=LessMemory MCP memory server
+After=network.target
+
+[Service]
+ExecStart=%h/.local/bin/lessmemory serve
+Restart=on-failure
+RestartSec=2
+# Hard ceilings. The resident daemon stays far below these; the on-demand
+# embedding worker is a child process and is counted in the same cgroup.
+MemoryHigh=400M
+MemoryMax=800M
+CPUQuota=200%
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=default.target

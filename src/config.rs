@@ -1,0 +1,148 @@
+//! Configuration: where projects live, where the index lives, how to serve.
+//!
+//! Read once at startup from `$LESSMEMORY_CONFIG`, or `$XDG_CONFIG_HOME/lessmemory/config.toml`,
+//! or `~/.config/lessmemory/config.toml`. Every field has a default, so an absent file
+//! gives a working single-project setup rooted at `~/memory`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// Project name used when a tool call does not name one.
+    pub default_project: String,
+    /// Project name -> directory of Markdown notes.
+    pub projects: BTreeMap<String, PathBuf>,
+    /// Directory holding the SQLite index. Derived state only: safe to delete.
+    pub data_dir: PathBuf,
+    pub server: ServerConfig,
+    pub embed: EmbedConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerConfig {
+    /// Address for the HTTP MCP endpoint. Loopback by default on purpose.
+    pub bind: String,
+    /// Optional bearer token; when set, every HTTP request must carry it.
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EmbedConfig {
+    /// Turn semantic search (and the embedding worker) on or off entirely.
+    pub enabled: bool,
+    /// Model2Vec model: a Hugging Face repo id or a local directory.
+    pub model: String,
+    /// Seconds of inactivity before the embedding worker process exits.
+    pub idle_timeout_secs: u64,
+    /// Texts per request sent to the worker.
+    pub batch_size: usize,
+    /// Minimum cosine similarity (0..1) for a semantic hit to be returned. Weaker
+    /// neighbours are dropped in semantic and hybrid search; text search is unaffected.
+    pub min_similarity: f32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let mut projects = BTreeMap::new();
+        projects.insert("main".to_string(), home().join("memory"));
+        Self {
+            default_project: "main".to_string(),
+            projects,
+            data_dir: xdg_dir("XDG_DATA_HOME", ".local/share").join("lessmemory"),
+            server: ServerConfig::default(),
+            embed: EmbedConfig::default(),
+        }
+    }
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self { bind: "127.0.0.1:8765".to_string(), token: None }
+    }
+}
+
+impl Default for EmbedConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            model: "minishlab/potion-multilingual-128M".to_string(),
+            idle_timeout_secs: 60,
+            batch_size: 64,
+            min_similarity: 0.25,
+        }
+    }
+}
+
+impl Config {
+    pub fn load(explicit: Option<&Path>) -> Result<Self> {
+        let path = match explicit {
+            Some(p) => Some(p.to_path_buf()),
+            None => std::env::var_os("LESSMEMORY_CONFIG").map(PathBuf::from).or_else(|| {
+                let p = xdg_dir("XDG_CONFIG_HOME", ".config").join("lessmemory/config.toml");
+                p.exists().then_some(p)
+            }),
+        };
+        let mut config: Config = match &path {
+            Some(p) => {
+                let text = std::fs::read_to_string(p)
+                    .with_context(|| format!("reading config {}", p.display()))?;
+                toml::from_str(&text).with_context(|| format!("parsing config {}", p.display()))?
+            }
+            None => Config::default(),
+        };
+        if let Ok(token) = std::env::var("LESSMEMORY_TOKEN")
+            && !token.is_empty()
+        {
+            config.server.token = Some(token);
+        }
+        config.data_dir = expand_tilde(&config.data_dir);
+        for dir in config.projects.values_mut() {
+            *dir = expand_tilde(dir);
+        }
+        if !config.projects.contains_key(&config.default_project) {
+            bail!("default_project '{}' is not listed under [projects]", config.default_project);
+        }
+        Ok(config)
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.data_dir.join("index.db")
+    }
+
+    /// Resolve an optional project name from a tool call to (name, root).
+    pub fn project(&self, name: Option<&str>) -> Result<(&str, &Path)> {
+        let name = name.filter(|n| !n.is_empty()).unwrap_or(&self.default_project);
+        match self.projects.get_key_value(name) {
+            Some((k, v)) => Ok((k.as_str(), v.as_path())),
+            None => bail!(
+                "unknown project '{name}'; known projects: {}",
+                self.projects.keys().cloned().collect::<Vec<_>>().join(", ")
+            ),
+        }
+    }
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn xdg_dir(var: &str, fallback: &str) -> PathBuf {
+    match std::env::var_os(var) {
+        Some(v) if !v.is_empty() => PathBuf::from(v),
+        _ => home().join(fallback),
+    }
+}
+
+fn expand_tilde(path: &Path) -> PathBuf {
+    match path.strip_prefix("~") {
+        Ok(rest) => home().join(rest),
+        Err(_) => path.to_path_buf(),
+    }
+}
