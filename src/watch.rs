@@ -43,13 +43,23 @@ pub fn start(engine: Arc<Engine>) -> Result<notify::RecommendedWatcher> {
             // been quiet for SETTLE, then index the batch.
             while let Ok(first) = rx.recv() {
                 let mut changed: BTreeSet<PathBuf> = BTreeSet::new();
-                collect(first, &mut changed);
+                let mut lost = collect(first, &mut changed);
                 loop {
                     match rx.recv_timeout(SETTLE) {
-                        Ok(ev) => collect(ev, &mut changed),
+                        Ok(ev) => lost |= collect(ev, &mut changed),
                         Err(RecvTimeoutError::Timeout) => break,
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
+                }
+                if lost {
+                    // Events were dropped, so the changed paths are incomplete:
+                    // reconcile every project instead.
+                    for (project, _) in &roots {
+                        if let Err(e) = engine.rescan(project) {
+                            eprintln!("lessmemory: rescanning {project} failed: {e:#}");
+                        }
+                    }
+                    continue;
                 }
                 let mut rescan: BTreeSet<String> = BTreeSet::new();
                 for path in changed {
@@ -85,12 +95,26 @@ fn is_hidden(rel: &str) -> bool {
     rel.split('/').any(|seg| seg.starts_with('.'))
 }
 
-fn collect(event: notify::Result<notify::Event>, into: &mut BTreeSet<PathBuf>) {
-    let Ok(event) = event else { return };
+/// Add the paths an event touched. Returns true when events may have been lost:
+/// the kernel queue overflowed (a path-less event flagged `Rescan`) or the
+/// watcher reported an error. Either way only a full rescan is reliable.
+fn collect(event: notify::Result<notify::Event>, into: &mut BTreeSet<PathBuf>) -> bool {
+    let event = match event {
+        Ok(event) => event,
+        Err(e) => {
+            eprintln!("lessmemory: file watcher error, rescanning: {e}");
+            return true;
+        }
+    };
+    if event.need_rescan() {
+        eprintln!("lessmemory: file watcher lost events, rescanning");
+        return true;
+    }
     if matches!(event.kind, EventKind::Access(_)) {
-        return;
+        return false;
     }
     into.extend(event.paths);
+    false
 }
 
 fn locate(roots: &[(String, PathBuf)], path: &std::path::Path) -> Option<(String, String)> {
@@ -112,5 +136,30 @@ mod tests {
         assert!(is_hidden("a/.b.md.1.2.lessmemory-tmp"));
         assert!(!is_hidden("a/b.md"));
         assert!(!is_hidden("a"));
+    }
+
+    #[test]
+    fn lost_events_ask_for_a_rescan() {
+        use notify::event::{AccessKind, CreateKind, Flag};
+        let mut paths = BTreeSet::new();
+        // inotify queue overflow: no paths, Rescan flag.
+        let overflow = notify::Event::new(EventKind::Other).set_flag(Flag::Rescan);
+        assert!(collect(Ok(overflow), &mut paths));
+        assert!(collect(
+            Err(notify::Error::generic("watch failed")),
+            &mut paths
+        ));
+        assert!(paths.is_empty());
+        let access =
+            notify::Event::new(EventKind::Access(AccessKind::Any)).add_path("/r/a.md".into());
+        assert!(!collect(Ok(access), &mut paths));
+        assert!(paths.is_empty());
+        let create =
+            notify::Event::new(EventKind::Create(CreateKind::File)).add_path("/r/b.md".into());
+        assert!(!collect(Ok(create), &mut paths));
+        assert_eq!(
+            paths.into_iter().collect::<Vec<_>>(),
+            [PathBuf::from("/r/b.md")]
+        );
     }
 }
