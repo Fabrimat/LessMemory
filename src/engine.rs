@@ -643,14 +643,28 @@ fn replace_section(current: &str, section: &str, content: &str) -> Result<String
         (hashes > 0 && t[hashes..].starts_with(' '))
             .then(|| (hashes, t[hashes..].trim().to_lowercase()))
     };
-    let start = lines
+    // Heading of each line; a `#` line inside fenced code (a shell or Python
+    // comment) is not a heading, the same rule `note::chunk` applies.
+    let mut in_code = false;
+    let headings: Vec<Option<(usize, String)>> = lines
         .iter()
-        .position(|l| level_of(l).is_some_and(|(_, h)| h == wanted))
+        .map(|l| {
+            let t = l.trim_start();
+            if t.starts_with("```") || t.starts_with("~~~") {
+                in_code = !in_code;
+                return None;
+            }
+            if in_code { None } else { level_of(l) }
+        })
+        .collect();
+    let start = headings
+        .iter()
+        .position(|h| h.as_ref().is_some_and(|(_, h)| *h == wanted))
         .ok_or_else(|| anyhow!("no heading '{section}' in the note"))?;
-    let level = level_of(lines[start]).map(|(l, _)| l).unwrap_or(1);
-    let end = lines[start + 1..]
+    let level = headings[start].as_ref().map(|(l, _)| *l).unwrap_or(1);
+    let end = headings[start + 1..]
         .iter()
-        .position(|l| level_of(l).is_some_and(|(lv, _)| lv <= level))
+        .position(|h| h.as_ref().is_some_and(|(lv, _)| *lv <= level))
         .map(|i| start + 1 + i)
         .unwrap_or(lines.len());
     let mut out: String = lines[..=start].concat();
@@ -701,6 +715,19 @@ mod tests {
         a.section = Some("A".into());
         let out = apply_edit(doc, &a).unwrap();
         assert_eq!(out, "# T\n\n## A\n\nnew a\n\n## B\nkeep b\n");
+    }
+
+    #[test]
+    fn section_replacement_skips_hashes_in_code() {
+        let doc = "# T\n\n## Setup\n```sh\n# install\nmake\n```\nold tail\n\n## Next\nkeep\n";
+        let mut a = edit("replace_section", "new");
+        a.section = Some("Setup".into());
+        let out = apply_edit(doc, &a).unwrap();
+        assert_eq!(out, "# T\n\n## Setup\n\nnew\n\n## Next\nkeep\n");
+        // A comment inside code is not a heading that can be targeted.
+        let doc = "# T\n\n~~~py\n# install\n~~~\n";
+        a.section = Some("install".into());
+        assert!(apply_edit(doc, &a).is_err());
     }
 
     #[test]
