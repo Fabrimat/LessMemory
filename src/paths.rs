@@ -119,6 +119,50 @@ pub fn atomic_write(path: &Path, content: &str) -> Result<()> {
     Ok(())
 }
 
+/// Rename `from` to `to`, failing with `AlreadyExists` instead of replacing an
+/// existing `to`. A check followed by `rename` leaves a window in which another
+/// program (an editor, a sync tool) can create `to` and lose it; this has none.
+///
+/// Uses `renameat2(RENAME_NOREPLACE)` where available. Filesystems without it get
+/// `link` + `unlink`, which is equally no-clobber (both names exist for an
+/// instant), and as a last resort a plain check-then-rename.
+pub fn rename_no_clobber(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+        let (src, dst) = (c(from)?, c(to)?);
+        // SAFETY: both pointers are valid NUL-terminated strings that outlive the
+        // call; AT_FDCWD makes relative paths resolve like `rename`.
+        let rc = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                src.as_ptr(),
+                libc::AT_FDCWD,
+                dst.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
+            return Err(err);
+        }
+    }
+    match std::fs::hard_link(from, to) {
+        Ok(()) => std::fs::remove_file(from),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) => {
+            if to.symlink_metadata().is_ok() {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            std::fs::rename(from, to)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,6 +210,22 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
         assert!(!std::fs::symlink_metadata(&note).unwrap().is_symlink());
         assert_eq!(std::fs::read_to_string(&note).unwrap(), "hello");
+    }
+
+    #[test]
+    fn rename_never_replaces_an_existing_file() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("a.md"), root.path().join("b.md"));
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        let err = rename_no_clobber(&a, &b).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "b");
+        let c = root.path().join("c.md");
+        rename_no_clobber(&a, &c).unwrap();
+        assert!(!a.exists());
+        assert_eq!(std::fs::read_to_string(&c).unwrap(), "a");
     }
 
     #[test]

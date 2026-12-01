@@ -428,7 +428,12 @@ impl Engine {
         if let Some(dir) = to.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::rename(&from, &to)?;
+        // The check above gives a clear message; this closes the window between
+        // it and the rename, in which another program could create `dest`.
+        paths::rename_no_clobber(&from, &to).map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => anyhow!("{dest} already exists"),
+            _ => anyhow::Error::from(e).context(format!("moving {} to {dest}", row.path)),
+        })?;
         let mut store = self.store();
         store.remove(project, &row.path)?;
         indexer::index_one(&mut store, project, root, &dest)?;
