@@ -4,6 +4,7 @@ mod config;
 mod doctor;
 mod embed;
 mod engine;
+mod facts;
 mod hook;
 mod indexer;
 mod mcp;
@@ -83,6 +84,25 @@ enum Command {
         /// Cosine similarity from which two notes count as near duplicates.
         #[arg(long, default_value_t = 0.92)]
         similarity: f32,
+    },
+    /// List facts (`- [category] text #tag` lines) across notes (read-only; prints JSON).
+    Facts {
+        #[arg(long)]
+        project: Option<String>,
+        /// Fact category, case-insensitive (e.g. decision, gotcha).
+        #[arg(long)]
+        category: Option<String>,
+        /// A #tag on the fact, or a frontmatter tag of its note.
+        #[arg(long)]
+        tag: Option<String>,
+        /// Only notes under this folder.
+        #[arg(long)]
+        folder: Option<String>,
+        /// Case-insensitive text the fact must contain.
+        #[arg(long)]
+        contains: Option<String>,
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
     },
     /// Agent hook entry points (read the hook payload on stdin).
     Hook {
@@ -193,16 +213,41 @@ fn run(config: Config, command: Command) -> Result<()> {
             similarity,
         } => {
             let (project, _) = config.project(project.as_deref())?;
-            let db = config.db_path();
-            if !db.exists() {
-                anyhow::bail!("no index at {}; run `lessmemory index` first", db.display());
-            }
-            // Read-only: never migrates, and never blocks a running daemon.
-            let store = store::Store::open_readonly(&db)?;
+            let store = open_index_readonly(&config)?;
             let report = doctor::report(&store, project, similarity)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
+        Command::Facts {
+            project,
+            category,
+            tag,
+            folder,
+            contains,
+            limit,
+        } => {
+            let (project, _) = config.project(project.as_deref())?;
+            let store = open_index_readonly(&config)?;
+            let query = facts::Query {
+                category,
+                tag,
+                folder,
+                contains,
+                limit,
+            };
+            let found = facts::query(&store, project, &query)?;
+            println!("{}", serde_json::to_string_pretty(&found)?);
+            Ok(())
+        }
         Command::Hook { .. } | Command::EmbedWorker { .. } => unreachable!("handled in main"),
     }
+}
+
+/// The index, read-only: never migrates it, and never blocks a running daemon.
+fn open_index_readonly(config: &Config) -> Result<store::Store> {
+    let db = config.db_path();
+    if !db.exists() {
+        anyhow::bail!("no index at {}; run `lessmemory index` first", db.display());
+    }
+    store::Store::open_readonly(&db)
 }
