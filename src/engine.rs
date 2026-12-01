@@ -320,10 +320,14 @@ impl Engine {
 
     pub fn read(&self, identifier: &str, project: Option<&str>) -> Result<(NoteRow, String)> {
         let (project, root) = self.config.project(project)?;
-        let row = self.find(project, identifier)?;
+        let mut row = self.find(project, identifier)?;
         let full = paths::contained(root, &row.path)?;
         let content =
             std::fs::read_to_string(&full).with_context(|| format!("reading {}", row.path))?;
+        // The checksum guards a later edit, which compares it with the file on
+        // disk: it must describe the content returned, not the possibly older
+        // indexed version (the watcher indexes outside edits with a delay).
+        row.checksum = checksum(content.as_bytes());
         Ok((row, content))
     }
 
@@ -864,5 +868,26 @@ mod tests {
         assert!(engine.read("Notes", None).is_ok());
         assert_eq!(engine.delete("a/one.md", None).unwrap(), "a/one.md");
         assert!(!root.path().join("a/one.md").exists());
+    }
+
+    #[test]
+    fn read_checksum_guards_an_edit_after_an_outside_change() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let engine = test_engine(root.path(), data.path());
+        write_note(&engine, "N", "n.md");
+        // Edited outside lessmemory; no watcher runs here, so the index lags.
+        std::fs::write(root.path().join("n.md"), "# N\nchanged outside\n").unwrap();
+        let (row, content) = engine.read("n.md", None).unwrap();
+        assert_eq!(row.checksum, checksum(content.as_bytes()));
+        engine
+            .edit(&EditArgs {
+                identifier: "n.md".into(),
+                operation: "append".into(),
+                content: "more".into(),
+                expected_checksum: Some(row.checksum),
+                ..Default::default()
+            })
+            .unwrap();
     }
 }
