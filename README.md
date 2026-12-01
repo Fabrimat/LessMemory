@@ -90,6 +90,12 @@ lessmemory search "release checklist"
 lessmemory status
 ```
 
+The CLI commands (`index`, `search`, `tool`, `status`) open the same index as a
+running daemon, through the same config. That is safe: writes are serialized
+across processes with a lock in the data directory. The index is derived state:
+deleting it, or upgrading to a build with a new index schema, only costs a full
+re-index (and re-embedding) on the next start.
+
 A systemd user unit with resource ceilings is in
 [`examples/lessmemory.service`](examples/lessmemory.service). It also supports
 socket activation (`LISTEN_FDS`).
@@ -143,6 +149,11 @@ The note syntax (facts, links, sections) is described in
 - JSON-RPC batch arrays are rejected (batching was removed from MCP).
 - Every path from a tool call is validated: no absolute paths, no `..`, no hidden
   segments, no symlink escapes, `.md` only. Writes are atomic.
+- Notes are input to your agents: search results, `read` and the hooks put note
+  text into their context. Anyone (or any agent) that can write to the memory can
+  therefore try to steer the others, as with any shared document. Give write
+  access only to agents you trust, review notes that look like instructions, and
+  keep secrets out of the memory.
 
 ## License
 
