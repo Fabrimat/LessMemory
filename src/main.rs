@@ -1,6 +1,7 @@
 //! lessmemory: a tiny, local-first Markdown memory server for AI agents.
 
 mod config;
+mod doctor;
 mod embed;
 mod engine;
 mod hook;
@@ -74,6 +75,15 @@ enum Command {
     },
     /// Show index and embedding status.
     Status,
+    /// Report broken links, duplicate titles and permalinks, empty notes and
+    /// near-duplicate notes (read-only; prints JSON).
+    Doctor {
+        #[arg(long)]
+        project: Option<String>,
+        /// Cosine similarity from which two notes count as near duplicates.
+        #[arg(long, default_value_t = 0.92)]
+        similarity: f32,
+    },
     /// Agent hook entry points (read the hook payload on stdin).
     Hook {
         #[command(subcommand)]
@@ -176,6 +186,21 @@ fn run(config: Config, command: Command) -> Result<()> {
             let mut status = engine.status()?;
             status["projects"] = engine.projects()?;
             println!("{}", serde_json::to_string_pretty(&status)?);
+            Ok(())
+        }
+        Command::Doctor {
+            project,
+            similarity,
+        } => {
+            let (project, _) = config.project(project.as_deref())?;
+            let db = config.db_path();
+            if !db.exists() {
+                anyhow::bail!("no index at {}; run `lessmemory index` first", db.display());
+            }
+            // Read-only: never migrates, and never blocks a running daemon.
+            let store = store::Store::open_readonly(&db)?;
+            let report = doctor::report(&store, project, similarity)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
         Command::Hook { .. } | Command::EmbedWorker { .. } => unreachable!("handled in main"),
