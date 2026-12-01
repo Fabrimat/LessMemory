@@ -523,6 +523,16 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Number of chunks with a stored vector.
+    pub fn embedded_count(&self) -> Result<usize> {
+        let n: i64 =
+            self.conn
+                .query_row("SELECT count(*) FROM chunks WHERE embedded = 1", [], |r| {
+                    r.get(0)
+                })?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
     pub fn pending_count(&self) -> Result<i64> {
         Ok(self
             .conn
