@@ -48,6 +48,13 @@ pub struct EmbedConfig {
     /// neighbours are dropped in semantic and hybrid search; text search is unaffected.
     /// 0.2 suits potion-multilingual-128M; potion-base-8M scores differently, use about 0.3.
     pub min_similarity: f32,
+    /// Seconds a starting worker may take to load its model, including a first
+    /// download from Hugging Face; a worker still silent after that is killed.
+    /// 0 waits forever.
+    pub startup_timeout_secs: u64,
+    /// Seconds a running worker may take to answer one batch before it is
+    /// killed. 0 waits forever.
+    pub request_timeout_secs: u64,
 }
 
 impl Default for Config {
@@ -81,6 +88,10 @@ impl Default for EmbedConfig {
             idle_timeout_secs: 60,
             batch_size: 64,
             min_similarity: 0.2,
+            // Generous on purpose: a large model on a slow link takes minutes.
+            startup_timeout_secs: 3600,
+            // A batch normally takes milliseconds; this only catches a hung worker.
+            request_timeout_secs: 300,
         }
     }
 }
@@ -172,6 +183,18 @@ fn effective_token(file: Option<String>, env: Option<String>) -> Option<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_timeouts_default_and_parse() {
+        let c: Config = toml::from_str("").unwrap();
+        assert_eq!(c.embed.startup_timeout_secs, 3600);
+        assert_eq!(c.embed.request_timeout_secs, 300);
+        let c: Config =
+            toml::from_str("[embed]\nstartup_timeout_secs = 0\nrequest_timeout_secs = 30\n")
+                .unwrap();
+        assert_eq!(c.embed.startup_timeout_secs, 0);
+        assert_eq!(c.embed.request_timeout_secs, 30);
+    }
 
     #[test]
     fn empty_token_is_none() {

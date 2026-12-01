@@ -68,6 +68,8 @@ enabled = true
 model = "minishlab/potion-multilingual-128M"   # or potion-base-8M for English only
 idle_timeout_secs = 60
 # min_similarity = 0.2     # semantic relevance cutoff, see below
+# startup_timeout_secs = 3600   # model load, including a first download; 0 = no limit
+# request_timeout_secs = 300    # one batch; a hung worker is killed after this
 ```
 
 `embed.min_similarity` is the minimum cosine similarity (shown as the score in

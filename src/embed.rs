@@ -15,6 +15,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -51,7 +52,50 @@ struct Worker {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     alive: Arc<AtomicBool>,
+    pid: u32,
     dim: usize,
+}
+
+impl Worker {
+    /// Kill a worker that stopped answering. The reaper thread then collects it.
+    fn kill(&self) {
+        kill_if_alive(self.pid, &self.alive);
+    }
+}
+
+/// SIGKILL `pid` unless the reaper already saw it exit (so a recycled pid is
+/// never hit, short of the instant between exit and the reaper's store).
+fn kill_if_alive(pid: u32, alive: &AtomicBool) {
+    if alive.load(Ordering::Acquire)
+        && let Ok(pid) = libc::pid_t::try_from(pid)
+    {
+        // SAFETY: kill takes no pointers; at worst it signals a process we own.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+}
+
+/// A worker that did not answer within its deadline.
+#[derive(Debug)]
+struct TimedOut(&'static str, Duration);
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "embedding worker gave no {} within {} s (see embed.*_timeout_secs); killed it",
+            self.0,
+            self.1.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for TimedOut {}
+
+/// `Some(duration)` for a positive number of seconds, `None` (no limit) for 0.
+fn limit(secs: u64) -> Option<Duration> {
+    (secs > 0).then(|| Duration::from_secs(secs))
 }
 
 /// Client side, owned by the daemon (or a one-shot CLI command).
@@ -96,8 +140,15 @@ impl Embedder {
                 self.worker = Some(self.spawn()?);
             }
             let worker = self.worker.as_mut().expect("just spawned");
-            match roundtrip(worker, texts) {
+            match roundtrip(worker, texts, limit(self.config.request_timeout_secs)) {
                 Ok(vectors) => return Ok((worker.dim, vectors)),
+                Err(e) if e.is::<TimedOut>() => {
+                    // A hung worker is not retried: that would wait out the
+                    // deadline twice while every search queues behind it.
+                    worker.kill();
+                    self.worker = None;
+                    return Err(e);
+                }
                 Err(e) if attempt == 0 && !worker.alive.load(Ordering::Acquire) => {
                     eprintln!("lessmemory: embedding worker went away ({e}); restarting");
                     self.worker = None;
@@ -126,6 +177,7 @@ impl Embedder {
             .context("starting embedding worker")?;
         let stdin = child.stdin.take().expect("piped");
         let mut stdout = BufReader::new(child.stdout.take().expect("piped"));
+        let pid = child.id();
 
         // A thread parked in wait() reaps the worker the moment it exits, so no
         // zombie is left behind and the daemon needs no polling timer.
@@ -139,28 +191,42 @@ impl Embedder {
                 flag.store(false, Ordering::Release);
             })?;
 
-        let mut line = String::new();
-        stdout.read_line(&mut line)?;
+        let line = match read_line_within(
+            &mut stdout,
+            "model load",
+            limit(self.config.startup_timeout_secs),
+        ) {
+            Ok(line) => line,
+            Err(e) => {
+                kill_if_alive(pid, &alive);
+                return Err(e);
+            }
+        };
         let hello: Hello = serde_json::from_str(line.trim())
             .map_err(|_| anyhow!("embedding worker failed to start (see its stderr above)"))?;
         Ok(Worker {
             stdin,
             stdout,
             alive,
+            pid,
             dim: hello.dim,
         })
     }
 }
 
-fn roundtrip(worker: &mut Worker, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+fn roundtrip(
+    worker: &mut Worker,
+    texts: &[String],
+    timeout: Option<Duration>,
+) -> Result<Vec<Vec<f32>>> {
     let mut payload = serde_json::to_vec(&Request {
         texts: texts.to_vec(),
     })?;
     payload.push(b'\n');
     worker.stdin.write_all(&payload)?;
     worker.stdin.flush()?;
-    let mut line = String::new();
-    if worker.stdout.read_line(&mut line)? == 0 {
+    let line = read_line_within(&mut worker.stdout, "answer", timeout)?;
+    if line.is_empty() {
         bail!("embedding worker closed its output");
     }
     let resp: Response = serde_json::from_str(line.trim())?;
@@ -175,6 +241,66 @@ fn roundtrip(worker: &mut Worker, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         );
     }
     Ok(resp.vectors)
+}
+
+/// Read one line (with its newline; empty at end of file), giving up with
+/// [`TimedOut`] if none is complete within `timeout`. Only waits in `poll`, so
+/// bytes already buffered are used first and a partial line keeps its progress.
+fn read_line_within(
+    reader: &mut BufReader<ChildStdout>,
+    what: &'static str,
+    timeout: Option<Duration>,
+) -> Result<String> {
+    use std::os::fd::AsRawFd;
+    let deadline = timeout.map(|t| (Instant::now() + t, t));
+    let mut line = Vec::new();
+    loop {
+        let buffered = reader.buffer();
+        if let Some(i) = buffered.iter().position(|&b| b == b'\n') {
+            line.extend_from_slice(&buffered[..=i]);
+            reader.consume(i + 1);
+            break;
+        }
+        let n = buffered.len();
+        line.extend_from_slice(buffered);
+        reader.consume(n);
+        if let Some((at, total)) = deadline {
+            let left = at.saturating_duration_since(Instant::now());
+            if left.is_zero() || !readable_within(reader.get_ref().as_raw_fd(), left)? {
+                return Err(TimedOut(what, total).into());
+            }
+        }
+        if reader.fill_buf()?.is_empty() {
+            break; // end of file
+        }
+    }
+    String::from_utf8(line).context("embedding worker output is not UTF-8")
+}
+
+/// Wait until `fd` is readable (data or end of file) or `timeout` passes.
+fn readable_within(fd: std::os::fd::RawFd, timeout: Duration) -> std::io::Result<bool> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let ms = libc::c_int::try_from(left.as_millis()).unwrap_or(libc::c_int::MAX);
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd for the duration of the call.
+        match unsafe { libc::poll(&mut pfd, 1, ms) } {
+            0 if left.is_zero() || ms < libc::c_int::MAX => return Ok(false),
+            0 => continue,
+            n if n > 0 => return Ok(true),
+            _ => {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
+        }
+    }
 }
 
 // --- Worker process -------------------------------------------------------------
@@ -621,5 +747,52 @@ mod mapped {
                 assert!(table(header, &data).unwrap().is_none(), "{header}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn child_stdout(script: &str) -> (std::process::Child, BufReader<ChildStdout>) {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        (child, out)
+    }
+
+    #[test]
+    fn reads_lines_then_end_of_file() {
+        let (mut child, mut out) = child_stdout("printf 'one\\ntw'; sleep 0.2; printf 'o\\n'");
+        let t = Some(Duration::from_secs(5));
+        assert_eq!(read_line_within(&mut out, "answer", t).unwrap(), "one\n");
+        // The second line arrives in two writes and is reassembled.
+        assert_eq!(read_line_within(&mut out, "answer", t).unwrap(), "two\n");
+        assert_eq!(read_line_within(&mut out, "answer", t).unwrap(), "");
+        assert_eq!(read_line_within(&mut out, "answer", None).unwrap(), "");
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn silent_worker_times_out() {
+        let (mut child, mut out) = child_stdout("printf 'partial'; sleep 10");
+        let started = Instant::now();
+        let err =
+            read_line_within(&mut out, "answer", Some(Duration::from_millis(200))).unwrap_err();
+        assert!(err.is::<TimedOut>(), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let alive = AtomicBool::new(true);
+        kill_if_alive(child.id(), &alive);
+        assert!(!child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn zero_means_no_limit() {
+        assert_eq!(limit(0), None);
+        assert_eq!(limit(3), Some(Duration::from_secs(3)));
     }
 }
