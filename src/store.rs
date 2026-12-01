@@ -127,7 +127,16 @@ impl Store {
         if version == SCHEMA_VERSION {
             return Ok(());
         }
-        // Derived state: on any schema change, drop and rebuild rather than migrate.
+        // A newer lessmemory built this index. Dropping it would break that build
+        // (possibly a running daemon) and force a full re-index and re-embed when
+        // it next starts, so refuse instead.
+        if version > SCHEMA_VERSION {
+            anyhow::bail!(
+                "the index was created by a newer lessmemory (schema {version}, this build \
+                 supports {SCHEMA_VERSION}); upgrade lessmemory, or delete the index to rebuild it"
+            );
+        }
+        // Derived state: on an older schema, drop and rebuild rather than migrate.
         self.conn.execute_batch(
             "DROP TABLE IF EXISTS notes; DROP TABLE IF EXISTS facts; DROP TABLE IF EXISTS links;
              DROP TABLE IF EXISTS chunks; DROP TABLE IF EXISTS chunks_fts;
@@ -684,5 +693,40 @@ mod tests {
         assert_eq!(store.pending_count().unwrap(), 1);
         embed_all(&mut store, &reused);
         assert_eq!(store.pending_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn newer_index_is_refused_not_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("i.db");
+        {
+            let mut store = Store::open(&db).unwrap();
+            let note = crate::note::parse("# A\nkeep me", "a");
+            store.upsert("p", "a.md", &note, "x", 1, 1).unwrap();
+            store
+                .conn
+                .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        let err = Store::open(&db).err().expect("newer index must be refused");
+        assert!(err.to_string().contains("newer lessmemory"), "{err:#}");
+        let conn = Connection::open(&db).unwrap();
+        let notes: i64 = conn
+            .query_row("SELECT count(*) FROM notes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(notes, 1);
+    }
+
+    #[test]
+    fn older_index_is_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("i.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch("CREATE TABLE notes (legacy TEXT); PRAGMA user_version = 0;")
+                .unwrap();
+        }
+        let store = Store::open(&db).unwrap();
+        assert_eq!(store.count("p").unwrap(), 0);
     }
 }
