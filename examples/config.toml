@@ -18,3 +18,7 @@ idle_timeout_secs = 60
 batch_size = 64
 # Drop semantic hits with cosine similarity below this. Use about 0.3 with potion-base-8M.
 # min_similarity = 0.2
+# Kill a worker that stays silent too long (0 = wait forever). Startup covers a
+# first model download, so keep it generous.
+# startup_timeout_secs = 3600
+# request_timeout_secs = 300
