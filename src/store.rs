@@ -523,14 +523,6 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn pending_count(&self) -> Result<i64> {
-        Ok(self
-            .conn
-            .query_row("SELECT count(*) FROM chunks WHERE embedded = 0", [], |r| {
-                r.get(0)
-            })?)
-    }
-
     /// Number of chunks with a stored vector.
     pub fn embedded_count(&self) -> Result<usize> {
         let n: i64 =
@@ -539,6 +531,14 @@ impl Store {
                     r.get(0)
                 })?;
         Ok(usize::try_from(n).unwrap_or(0))
+    }
+
+    pub fn pending_count(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT count(*) FROM chunks WHERE embedded = 0", [], |r| {
+                r.get(0)
+            })?)
     }
 
     /// Store vectors for chunks. Chunks deleted meanwhile (the file changed while the
