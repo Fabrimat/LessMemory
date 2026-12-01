@@ -140,6 +140,11 @@ report: links whose target does not exist, notes sharing a title or permalink
 (which `edit`, `move` and `delete` refuse as ambiguous), empty notes, and, when
 embeddings exist, pairs of notes whose content is nearly the same.
 
+`lessmemory facts [--category decision] [--tag release] [--folder ops] [--contains text]`
+lists the facts (`- [category] text #tag` lines) across notes as JSON, for
+questions like "every decision tagged release". `--tag` matches a tag on the fact
+or on its note.
+
 ## Security
 
 - Binds to loopback by default. Binding to any non-loopback address (including
