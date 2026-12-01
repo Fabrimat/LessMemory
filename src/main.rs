@@ -13,6 +13,9 @@ mod server;
 mod store;
 mod watch;
 
+#[cfg(test)]
+mod integration_tests;
+
 use std::path::PathBuf;
 
 use anyhow::Result;
