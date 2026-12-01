@@ -160,9 +160,19 @@ fn tag_list(value: Value) -> Vec<String> {
         .collect()
 }
 
+/// The first `# ` heading outside fenced code: a shell or Python comment in a
+/// code block is not a title.
 fn first_h1(body: &str) -> Option<String> {
+    let mut in_code = false;
     body.lines()
-        .find_map(|l| l.strip_prefix("# "))
+        .find_map(|l| {
+            let t = l.trim_start();
+            if t.starts_with("```") || t.starts_with("~~~") {
+                in_code = !in_code;
+                return None;
+            }
+            if in_code { None } else { l.strip_prefix("# ") }
+        })
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
 }
@@ -200,7 +210,9 @@ fn extract_structure(body: &str) -> (Vec<Fact>, Vec<Link>) {
             None => links.extend(inline_links(line, "links_to")),
         }
     }
-    links.dedup();
+    // Keep the first occurrence of each (kind, target), wherever repeats appear.
+    let mut seen = std::collections::HashSet::new();
+    links.retain(|l| seen.insert((l.kind.clone(), l.target.clone())));
     (facts, links)
 }
 
@@ -420,6 +432,24 @@ mod tests {
         assert_eq!(n.permalink, "my-file");
         assert_eq!(n.links.len(), 2);
         assert_eq!(n.links[1].target, "B");
+    }
+
+    #[test]
+    fn title_skips_code_and_links_are_unique() {
+        let n = parse(
+            "```sh\n# not a title\n```\n\n# Real\n\nSee [[A]].\n\nAgain [[A]] and [[B]].\n- [[A]]\n",
+            "f",
+        );
+        assert_eq!(n.title, "Real");
+        let links: Vec<_> = n
+            .links
+            .iter()
+            .map(|l| (l.kind.as_str(), l.target.as_str()))
+            .collect();
+        assert_eq!(
+            links,
+            [("links_to", "A"), ("links_to", "B"), ("relates_to", "A")]
+        );
     }
 
     #[test]
