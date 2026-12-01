@@ -133,7 +133,15 @@ fn prompt_matches(store: &Store, project: &str, prompt: &str) -> Result<Option<S
         .into_iter()
         .filter(|w| w.chars().count() >= 4)
         .collect();
-    words.sort_by_key(|w| std::cmp::Reverse(w.chars().count()));
+    // Longest (most specific) words first. Ties are broken alphabetically so that
+    // equal words end up adjacent and `dedup` removes every repeat, not just
+    // consecutive ones: a repeated word must not count as two distinct matches.
+    words.sort_by(|a, b| {
+        b.chars()
+            .count()
+            .cmp(&a.chars().count())
+            .then_with(|| a.cmp(b))
+    });
     words.dedup();
     words.truncate(10);
     if words.is_empty() {
@@ -206,5 +214,33 @@ mod tests {
         .unwrap();
         assert_eq!(repo_name(&wt.join("sub")).as_deref(), Some("my-repo"));
         assert_eq!(repo_name(&main).as_deref(), Some("my-repo"));
+    }
+
+    #[test]
+    fn repeated_prompt_word_counts_once() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("d.md"), "# Deploy\nHow we deploy.\n").unwrap();
+        std::fs::write(
+            root.path().join("s.md"),
+            "# Server deploy\nThe server deploy steps.\n",
+        )
+        .unwrap();
+        let db = data.path().join("index.db");
+        {
+            let mut store = Store::open(&db).unwrap();
+            crate::indexer::scan(&mut store, "p", root.path(), false).unwrap();
+        }
+        let store = Store::open_readonly(&db).unwrap();
+        // "deploy" and "server" have the same length, so before the fix the two
+        // "deploy" were not adjacent after sorting and both survived dedup.
+        let out = prompt_matches(&store, "p", "deploy server deploy")
+            .unwrap()
+            .expect("the note with both words matches");
+        assert!(out.contains("s.md"), "{out}");
+        assert!(
+            !out.contains("d.md"),
+            "matches one distinct word only: {out}"
+        );
     }
 }
