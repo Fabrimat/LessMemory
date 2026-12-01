@@ -498,6 +498,12 @@ impl Store {
         Ok(())
     }
 
+    /// True when stored vectors exist and were computed by `model`. Vectors from
+    /// another model live in a different space and must not be queried.
+    pub fn has_vectors_for(&self, model: &str) -> Result<bool> {
+        Ok(self.has_vectors()? && self.meta_get("embed_model")?.as_deref() == Some(model))
+    }
+
     pub fn has_vectors(&self) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT count(*) FROM sqlite_master WHERE name = 'chunk_vec'",
