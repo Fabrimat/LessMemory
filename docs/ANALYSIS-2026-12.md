@@ -1,7 +1,9 @@
 # LessMemory code analysis, December 2026
 
 Scope: the whole repository at `c082154` (about 6,600 lines of Rust, the README,
-`docs/FORMAT.md`, the examples, `scripts/measure.sh` and CI). Every source file was read.
+`docs/FORMAT.md`, the examples, `scripts/measure.sh` and CI). Every source file was read
+in full, including the compact tokenizer (`src/embed/unigram.rs`, `normalize.rs`); the
+opt-in parity tests (`src/embed/parity.rs`) were only skimmed.
 The baseline is green: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`
 (with and without default features) and `cargo test` (47 passed, 3 ignored parity tests).
 
@@ -172,6 +174,11 @@ lists the link twice. `incoming` hides it with `DISTINCT`, but `outgoing` does n
 If one chunk deterministically crashes the worker (a tokenizer bug on an exotic input),
 the whole batch of 64 fails. Every later kick retries the same batch first, so nothing
 else is ever embedded. Bisecting a failed batch would isolate the bad chunk.
+
+No concrete trigger was found. In the compact tokenizer, the Viterbi `expect` holds
+because every character boundary is reachable (a piece or the unknown fallback), and
+the row index is bounded by the `id_bound <= rows` check done at load time. The risk
+is therefore limited to the `tokenizers` fallback path and to future changes.
 
 ### 14. CI does not build without the `embed` feature (confirmed)
 
