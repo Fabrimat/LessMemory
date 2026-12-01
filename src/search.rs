@@ -86,7 +86,7 @@ pub fn semantic(
     let total = store.embedded_count()?;
     let mut k = (limit * 8).max(40);
     loop {
-        let rows = knn(store, project, vector, filters, k)?;
+        let rows = knn(store, project, vector, filters, k, min_similarity)?;
         // Filter before grouping so `limit` counts relevant notes only.
         let mut hits = group_best(retain_similar(rows, min_similarity), limit);
         if hits.len() >= limit || k >= total || k >= KNN_MAX {
@@ -102,13 +102,16 @@ pub fn semantic(
 /// sqlite-vec refuses a KNN `k` above this.
 const KNN_MAX: usize = 4096;
 
-/// The `k` nearest chunks of all projects, filtered, nearest first.
+/// The `k` nearest chunks of all projects, filtered, nearest first. Rows below
+/// `min_similarity` are dropped in SQL, so a widened `k` does not copy thousands
+/// of irrelevant chunk texts out of SQLite.
 fn knn(
     store: &Store,
     project: &str,
     vector: &[f32],
     filters: &Filters,
     k: usize,
+    min_similarity: f32,
 ) -> Result<Vec<Hit>> {
     let mut stmt = store.conn.prepare_cached(
         "SELECT n.path, n.title, n.kind, n.tags, c.heading, c.text, v.distance
@@ -118,6 +121,7 @@ fn knn(
            AND (?4 IS NULL OR n.kind = ?4)
            AND (?5 IS NULL OR EXISTS (SELECT 1 FROM json_each(n.tags) WHERE value = ?5))
            AND (?6 IS NULL OR substr(n.path, 1, length(?6)) = ?6)
+           AND v.distance <= ?7
          ORDER BY v.distance",
     )?;
     let rows = stmt.query_map(
@@ -127,7 +131,8 @@ fn knn(
             project,
             filters.kind,
             filters.tag,
-            folder_prefix(filters)
+            folder_prefix(filters),
+            1.0 - f64::from(min_similarity)
         ],
         |r| {
             let tags: String = r.get(3)?;
@@ -373,6 +378,12 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, "quiet/t.md");
         assert!((hits[0].score - 0.8).abs() < 1e-6);
+        // The similarity cutoff still applies at any `k`.
+        assert!(
+            semantic(&store, "p", &[1.0, 0.0], &quiet, 5, 0.9)
+                .unwrap()
+                .is_empty()
+        );
         // Unfiltered, the nearest notes still come first and the limit holds.
         let all = semantic(&store, "p", &[1.0, 0.0], &Filters::default(), 5, 0.2).unwrap();
         assert_eq!(all.len(), 5);
