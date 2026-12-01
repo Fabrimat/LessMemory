@@ -554,6 +554,30 @@ impl Store {
         Ok(())
     }
 
+    /// Take chunks the worker cannot embed out of the queue (`embedded = 2`).
+    /// They come back when their note is re-indexed (new rows) or the model
+    /// changes (`ensure_vectors` resets every chunk).
+    pub fn set_aside(&mut self, ids: &[i64]) -> Result<()> {
+        let tx = self.write_tx()?;
+        {
+            let mut mark = tx.prepare_cached("UPDATE chunks SET embedded = 2 WHERE id = ?1")?;
+            for id in ids {
+                mark.execute([id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Chunks set aside because the worker fails on them.
+    pub fn set_aside_count(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT count(*) FROM chunks WHERE embedded = 2", [], |r| {
+                r.get(0)
+            })?)
+    }
+
     /// Release memory and fold the WAL back into the main file. Called when the
     /// daemon goes idle so that a resting process holds no write-ahead log or cache.
     pub fn compact_idle(&self) -> Result<()> {

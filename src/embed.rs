@@ -58,6 +58,9 @@ struct Worker {
 pub struct Embedder {
     config: EmbedConfig,
     worker: Option<Worker>,
+    /// Program run as the worker, instead of this executable; tests only.
+    #[cfg(test)]
+    program: Option<std::path::PathBuf>,
 }
 
 impl Embedder {
@@ -65,7 +68,15 @@ impl Embedder {
         Self {
             config,
             worker: None,
+            #[cfg(test)]
+            program: None,
         }
+    }
+
+    /// Run `program` as the worker (it gets the usual arguments).
+    #[cfg(test)]
+    pub fn set_program(&mut self, program: std::path::PathBuf) {
+        self.program = Some(program);
     }
 
     pub fn enabled(&self) -> bool {
@@ -113,6 +124,8 @@ impl Embedder {
 
     fn spawn(&self) -> Result<Worker> {
         let exe = std::env::current_exe().context("locating lessmemory executable")?;
+        #[cfg(test)]
+        let exe = self.program.clone().unwrap_or(exe);
         let mut child = Command::new(exe)
             .arg("embed-worker")
             .arg("--model")
