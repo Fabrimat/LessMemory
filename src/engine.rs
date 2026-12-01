@@ -252,9 +252,18 @@ impl Engine {
                 return Ok(done);
             }
             let texts: Vec<String> = pending.iter().map(|p| p.text.clone()).collect();
-            let (dim, vectors) = {
+            let result = {
                 let mut e = self.embedder.lock().unwrap_or_else(|e| e.into_inner());
-                e.embed(&texts)?
+                e.embed(&texts)
+            };
+            let (dim, vectors) = match result {
+                Ok(r) => r,
+                Err(err) => {
+                    // Set aside the chunks that fail on their own, then go on
+                    // with the rest; a broken worker or model stays an error.
+                    self.set_aside_failing(&pending, err)?;
+                    continue;
+                }
             };
             let model = self.config.embed.model.clone();
             let mut store = self.store();
@@ -263,6 +272,37 @@ impl Engine {
             store.store_vectors(&items)?;
             done += items.len();
         }
+    }
+
+    /// A batch failed. If the worker works at all (it embeds an empty text), the
+    /// cause is in the batch: embed each chunk alone and set aside those that
+    /// fail, so one text that crashes the worker cannot stall the whole queue.
+    /// Set-aside chunks are retried when their note changes or the model does.
+    /// Returns the original error when the worker itself is broken, or when no
+    /// single chunk fails alone (a transient failure, retried at the next kick).
+    fn set_aside_failing(
+        &self,
+        pending: &[crate::store::PendingChunk],
+        err: anyhow::Error,
+    ) -> Result<()> {
+        let mut e = self.embedder.lock().unwrap_or_else(|e| e.into_inner());
+        if e.embed(&[String::new()]).is_err() {
+            return Err(err);
+        }
+        let failing: Vec<i64> = pending
+            .iter()
+            .filter(|p| e.embed(std::slice::from_ref(&p.text)).is_err())
+            .map(|p| p.id)
+            .collect();
+        drop(e);
+        if failing.is_empty() {
+            return Err(err);
+        }
+        eprintln!(
+            "lessmemory: setting aside {} chunk(s) the embedding worker fails on: {err:#}",
+            failing.len()
+        );
+        self.store().set_aside(&failing)
     }
 
     // --- Tools ------------------------------------------------------------------------
@@ -527,6 +567,7 @@ impl Engine {
                 "model": self.config.embed.model,
                 "indexed_model": store.meta_get("embed_model")?,
                 "pending_chunks": store.pending_count()?,
+                "set_aside_chunks": store.set_aside_count()?,
                 "worker_running": running,
             },
         }))
@@ -836,6 +877,75 @@ mod tests {
                 "lost line-{i}"
             );
         }
+    }
+
+    /// A stand-in embedding worker that crashes on any batch containing POISON.
+    fn fake_worker(dir: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("fake-worker");
+        std::fs::write(
+            &path,
+            "#!/usr/bin/env python3\n\
+             import json, sys\n\
+             print(json.dumps({'model': 'm', 'dim': 2}), flush=True)\n\
+             for line in sys.stdin:\n\
+             \x20   texts = json.loads(line)['texts']\n\
+             \x20   if any('POISON' in t for t in texts):\n\
+             \x20       sys.exit(1)\n\
+             \x20   print(json.dumps({'vectors': [[1.0, 0.0] for _ in texts]}), flush=True)\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_chunk_that_crashes_the_worker_does_not_stall_the_queue() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        for i in 0..5 {
+            std::fs::write(
+                root.path().join(format!("n{i}.md")),
+                format!("# N{i}\nfine"),
+            )
+            .unwrap();
+        }
+        std::fs::write(root.path().join("bad.md"), "# Bad\nPOISON").unwrap();
+        let engine = test_engine(root.path(), data.path());
+        engine
+            .embedder
+            .lock()
+            .unwrap()
+            .set_program(fake_worker(data.path()));
+        engine.scan_all(false).unwrap();
+        assert_eq!(engine.embed_pending().unwrap(), 5);
+        let store = engine.store();
+        assert_eq!(store.pending_count().unwrap(), 0);
+        assert_eq!(store.set_aside_count().unwrap(), 1);
+        drop(store);
+        // Fixing the note brings its chunk back into the queue.
+        std::fs::write(root.path().join("bad.md"), "# Bad\nhealed").unwrap();
+        engine.file_changed("p", "bad.md").unwrap();
+        assert_eq!(engine.embed_pending().unwrap(), 1);
+        assert_eq!(engine.store().set_aside_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_broken_worker_sets_nothing_aside() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.md"), "# A\none").unwrap();
+        let engine = test_engine(root.path(), data.path());
+        engine
+            .embedder
+            .lock()
+            .unwrap()
+            .set_program(std::path::PathBuf::from("/nonexistent/worker"));
+        engine.scan_all(false).unwrap();
+        assert!(engine.embed_pending().is_err());
+        assert_eq!(engine.store().set_aside_count().unwrap(), 0);
+        // Even a single failing chunk is not blamed while the worker is broken.
+        assert_eq!(engine.store().pending_count().unwrap(), 1);
     }
 
     #[test]
