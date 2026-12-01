@@ -531,6 +531,16 @@ impl Store {
             })?)
     }
 
+    /// Number of chunks with a stored vector.
+    pub fn embedded_count(&self) -> Result<usize> {
+        let n: i64 =
+            self.conn
+                .query_row("SELECT count(*) FROM chunks WHERE embedded = 1", [], |r| {
+                    r.get(0)
+                })?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
     /// Store vectors for chunks. Chunks deleted meanwhile (the file changed while the
     /// worker was busy) are skipped: their replacements are already queued.
     pub fn store_vectors(&mut self, items: &[(i64, Vec<f32>)]) -> Result<()> {

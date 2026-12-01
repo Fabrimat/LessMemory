@@ -79,8 +79,37 @@ pub fn semantic(
     if !store.has_vectors()? {
         return Ok(Vec::new());
     }
-    // KNN runs over every project's vectors; over-fetch, then filter and group.
-    let k = (limit * 8).max(40) as i64;
+    // KNN runs over every project's vectors and the filters apply afterwards, so
+    // the nearest `k` can all belong elsewhere. Start with a modest over-fetch and
+    // widen it while the filtered result is short, until `k` covers every vector
+    // or reaches sqlite-vec's limit.
+    let total = store.embedded_count()?;
+    let mut k = (limit * 8).max(40);
+    loop {
+        let rows = knn(store, project, vector, filters, k)?;
+        // Filter before grouping so `limit` counts relevant notes only.
+        let mut hits = group_best(retain_similar(rows, min_similarity), limit);
+        if hits.len() >= limit || k >= total || k >= KNN_MAX {
+            for h in &mut hits {
+                h.snippet = snippet(&h.snippet, &[]);
+            }
+            return Ok(hits);
+        }
+        k = (k * 4).min(KNN_MAX);
+    }
+}
+
+/// sqlite-vec refuses a KNN `k` above this.
+const KNN_MAX: usize = 4096;
+
+/// The `k` nearest chunks of all projects, filtered, nearest first.
+fn knn(
+    store: &Store,
+    project: &str,
+    vector: &[f32],
+    filters: &Filters,
+    k: usize,
+) -> Result<Vec<Hit>> {
     let mut stmt = store.conn.prepare_cached(
         "SELECT n.path, n.title, n.kind, n.tags, c.heading, c.text, v.distance
          FROM (SELECT rowid, distance FROM chunk_vec WHERE embedding MATCH ?1 AND k = ?2) v
@@ -94,7 +123,7 @@ pub fn semantic(
     let rows = stmt.query_map(
         params![
             f32_bytes(vector),
-            k,
+            k as i64,
             project,
             filters.kind,
             filters.tag,
@@ -114,13 +143,7 @@ pub fn semantic(
             })
         },
     )?;
-    // Filter before grouping so `limit` counts relevant notes only.
-    let rows = retain_similar(rows.collect::<rusqlite::Result<Vec<_>>>()?, min_similarity);
-    let mut hits = group_best(rows, limit);
-    for h in &mut hits {
-        h.snippet = snippet(&h.snippet, &[]);
-    }
-    Ok(hits)
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 /// The vec0 table uses `distance_metric=cosine`, so distance is `1 - cos` (0..2)
@@ -315,6 +338,45 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].path, "c");
         assert_eq!(retain_similar(vec![hit("d", -0.5)], -1.0).len(), 1);
+    }
+
+    #[test]
+    fn semantic_filter_finds_a_match_beyond_the_first_k() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("i.db")).unwrap();
+        store.ensure_vectors("m", 2).unwrap();
+        // 60 chunks elsewhere sit exactly on the query; the one under the filter
+        // is a good but not perfect match (similarity 0.8).
+        for i in 0..60 {
+            let n = crate::note::parse(&format!("# A{i}\ntext"), "a");
+            store
+                .upsert("p", &format!("busy/a{i}.md"), &n, "x", 1, 1)
+                .unwrap();
+        }
+        let n = crate::note::parse("# Target\ntext", "t");
+        store.upsert("p", "quiet/t.md", &n, "x", 1, 1).unwrap();
+        // Written directly so the test does not depend on how vectors are stored.
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO chunk_vec (rowid, embedding)
+                   SELECT c.id, CASE WHEN n.title = 'Target' THEN '[0.8, 0.6]' ELSE '[1.0, 0.0]' END
+                   FROM chunks c JOIN notes n ON n.id = c.note_id;
+                 UPDATE chunks SET embedded = 1;",
+            )
+            .unwrap();
+        let quiet = Filters {
+            folder: Some("quiet".into()),
+            ..Default::default()
+        };
+        let hits = semantic(&store, "p", &[1.0, 0.0], &quiet, 5, 0.2).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "quiet/t.md");
+        assert!((hits[0].score - 0.8).abs() < 1e-6);
+        // Unfiltered, the nearest notes still come first and the limit holds.
+        let all = semantic(&store, "p", &[1.0, 0.0], &Filters::default(), 5, 0.2).unwrap();
+        assert_eq!(all.len(), 5);
+        assert!(all.iter().all(|h| h.path.starts_with("busy/")));
     }
 
     #[test]
