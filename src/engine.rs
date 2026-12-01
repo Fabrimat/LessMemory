@@ -259,7 +259,11 @@ impl Engine {
             let model = self.config.embed.model.clone();
             let mut store = self.store();
             store.ensure_vectors(&model, dim)?;
-            let items: Vec<(i64, Vec<f32>)> = pending.iter().map(|p| p.id).zip(vectors).collect();
+            let items: Vec<(i64, &str, Vec<f32>)> = pending
+                .iter()
+                .zip(vectors)
+                .map(|(p, v)| (p.id, p.text.as_str(), v))
+                .collect();
             store.store_vectors(&items)?;
             done += items.len();
         }

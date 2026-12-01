@@ -531,18 +531,33 @@ impl Store {
             })?)
     }
 
-    /// Store vectors for chunks. Chunks deleted meanwhile (the file changed while the
-    /// worker was busy) are skipped: their replacements are already queued.
-    pub fn store_vectors(&mut self, items: &[(i64, Vec<f32>)]) -> Result<()> {
+    /// Store vectors for chunks, each with the text it was computed from. A chunk
+    /// whose text changed while the worker was busy is skipped, and so is one that
+    /// was deleted: its replacement is already queued. Comparing the text, not just
+    /// the id, matters because SQLite reuses the highest rowids, so a re-indexed note
+    /// can get back the very ids of the chunks it replaced.
+    pub fn store_vectors(&mut self, items: &[(i64, &str, Vec<f32>)]) -> Result<()> {
         let tx = self.write_tx()?;
         {
-            let mut alive = tx.prepare_cached("SELECT 1 FROM chunks WHERE id = ?1")?;
+            let mut current = tx.prepare_cached(
+                "SELECT n.title, c.heading, c.text FROM chunks c JOIN notes n ON n.id = c.note_id
+                 WHERE c.id = ?1",
+            )?;
             let mut del = tx.prepare_cached("DELETE FROM chunk_vec WHERE rowid = ?1")?;
             let mut ins =
                 tx.prepare_cached("INSERT INTO chunk_vec (rowid, embedding) VALUES (?1, ?2)")?;
             let mut mark = tx.prepare_cached("UPDATE chunks SET embedded = 1 WHERE id = ?1")?;
-            for (id, vector) in items {
-                if alive.query_row([id], |_| Ok(())).optional()?.is_none() {
+            for (id, text, vector) in items {
+                let now: Option<String> = current
+                    .query_row([id], |r| {
+                        Ok(embed_text(
+                            &r.get::<_, String>(0)?,
+                            &r.get::<_, String>(1)?,
+                            &r.get::<_, String>(2)?,
+                        ))
+                    })
+                    .optional()?;
+                if now.as_deref() != Some(*text) {
                     continue;
                 }
                 del.execute([id])?;
@@ -637,4 +652,37 @@ fn tune(conn: &Connection) -> Result<()> {
          PRAGMA wal_autocheckpoint = 256;",
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn embed_all(store: &mut Store, pending: &[PendingChunk]) {
+        let items: Vec<_> = pending
+            .iter()
+            .map(|p| (p.id, p.text.as_str(), vec![1.0, 0.0]))
+            .collect();
+        store.store_vectors(&items).unwrap();
+    }
+
+    #[test]
+    fn vector_is_not_stored_for_text_that_changed_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("i.db")).unwrap();
+        store.ensure_vectors("m", 2).unwrap();
+        let old = crate::note::parse("# A\nold text", "a");
+        store.upsert("p", "a.md", &old, "x", 1, 1).unwrap();
+        let pending = store.pending_chunks(10).unwrap();
+        // The file changes while the worker computes; SQLite hands the new chunks
+        // the ids of the ones it just deleted.
+        let new = crate::note::parse("# A\ncompletely new text", "a");
+        store.upsert("p", "a.md", &new, "y", 2, 2).unwrap();
+        let reused = store.pending_chunks(10).unwrap();
+        assert_eq!(pending[0].id, reused[0].id, "test relies on rowid reuse");
+        embed_all(&mut store, &pending);
+        assert_eq!(store.pending_count().unwrap(), 1);
+        embed_all(&mut store, &reused);
+        assert_eq!(store.pending_count().unwrap(), 0);
+    }
 }
