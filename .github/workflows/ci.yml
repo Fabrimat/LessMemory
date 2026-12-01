@@ -20,6 +20,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # The README documents installing without semantic search; keep that build working.
+      - run: cargo clippy --no-default-features --all-targets -- -D warnings
+      - run: cargo test --no-default-features
       - run: cargo build --release
       - name: Resource check
         run: IDLE=10 scripts/measure.sh target/release/lessmemory 200 100
