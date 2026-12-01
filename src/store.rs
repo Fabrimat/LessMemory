@@ -498,6 +498,28 @@ impl Store {
         Ok(())
     }
 
+    /// True when stored vectors exist and were computed by `model`. Vectors from
+    /// another model live in a different space and must not be queried.
+    pub fn has_vectors_for(&self, model: &str) -> Result<bool> {
+        Ok(self.has_vectors()? && self.meta_get("embed_model")?.as_deref() == Some(model))
+    }
+
+    /// Drop vectors computed by a model other than `model` and queue every chunk
+    /// again. Returns true when something was dropped. `ensure_vectors` would do
+    /// the same, but only once a batch is pending; this runs even when none is.
+    pub fn drop_foreign_vectors(&mut self, model: &str) -> Result<bool> {
+        if !self.has_vectors()? || self.meta_get("embed_model")?.as_deref() == Some(model) {
+            return Ok(false);
+        }
+        let tx = self.write_tx()?;
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS chunk_vec; UPDATE chunks SET embedded = 0;
+             DELETE FROM meta WHERE key IN ('embed_model', 'embed_dim');",
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn has_vectors(&self) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT count(*) FROM sqlite_master WHERE name = 'chunk_vec'",

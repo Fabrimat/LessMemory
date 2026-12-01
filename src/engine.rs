@@ -246,6 +246,15 @@ impl Engine {
         if !enabled {
             return Ok(0);
         }
+        if self
+            .store()
+            .drop_foreign_vectors(&self.config.embed.model)?
+        {
+            eprintln!(
+                "lessmemory: embedding model changed to {}, re-embedding every note",
+                self.config.embed.model
+            );
+        }
         loop {
             let pending = self.store().pending_chunks(batch)?;
             if pending.is_empty() {
@@ -276,7 +285,9 @@ impl Engine {
             "semantic" => Mode::Semantic,
             "hybrid" => Mode::Hybrid,
             "auto" => {
-                if self.config.embed.enabled && self.store().has_vectors()? {
+                if self.config.embed.enabled
+                    && self.store().has_vectors_for(&self.config.embed.model)?
+                {
                     Mode::Hybrid
                 } else {
                     Mode::Text
@@ -304,14 +315,28 @@ impl Engine {
             }
             Err(e) => return Err(e),
         };
-        let sem = search::semantic(
-            &self.store(),
-            project,
-            &vector,
-            &args.filters,
-            limit,
-            self.config.embed.min_similarity,
-        )?;
+        // Vectors from another model (the configuration changed and re-embedding
+        // has not caught up) are not comparable with this query vector.
+        let sem = if self.store().has_vectors_for(&self.config.embed.model)? {
+            search::semantic(
+                &self.store(),
+                project,
+                &vector,
+                &args.filters,
+                limit,
+                self.config.embed.min_similarity,
+            )
+        } else {
+            Ok(Vec::new())
+        };
+        let sem = match sem {
+            Ok(sem) => sem,
+            Err(e) if auto => {
+                eprintln!("lessmemory: semantic search failed, using text only: {e:#}");
+                return Ok(text_hits);
+            }
+            Err(e) => return Err(e),
+        };
         Ok(match mode {
             Mode::Semantic => sem,
             _ => search::fuse(text_hits, sem, limit),
@@ -741,6 +766,62 @@ mod tests {
         assert_eq!(engine.store().stamps("p").unwrap().len(), 0);
         engine.file_changed("p", "ok.md").unwrap();
         assert_eq!(engine.store().stamps("p").unwrap().len(), 1);
+    }
+
+    /// An index whose only note was embedded by `old-model`, opened by an engine
+    /// configured for `new-model` (which cannot load: there is no such model).
+    fn engine_after_model_change(root: &std::path::Path, data: &std::path::Path) -> Arc<Engine> {
+        std::fs::write(root.join("n.md"), "# Deploy\nrelease steps\n").unwrap();
+        {
+            let mut store = Store::open(&data.join("index.db")).unwrap();
+            indexer::scan(&mut store, "p", root, false).unwrap();
+            store.ensure_vectors("old-model", 2).unwrap();
+            // Written directly so the test does not depend on how vectors are stored.
+            store
+                .conn
+                .execute_batch(
+                    "INSERT INTO chunk_vec (rowid, embedding) SELECT id, '[1.0, 0.0]' FROM chunks;
+                     UPDATE chunks SET embedded = 1;",
+                )
+                .unwrap();
+            assert_eq!(store.pending_count().unwrap(), 0);
+        }
+        let mut config = Config::default();
+        config.projects.clear();
+        config.projects.insert("p".into(), root.to_path_buf());
+        config.default_project = "p".into();
+        config.data_dir = data.to_path_buf();
+        config.embed.model = "/nonexistent/new-model".into();
+        Engine::open(config).unwrap()
+    }
+
+    #[test]
+    fn model_change_requeues_every_chunk() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let engine = engine_after_model_change(root.path(), data.path());
+        // Nothing is pending, yet the old vectors must go. Embedding the requeued
+        // chunk then fails, since the new model does not exist.
+        assert!(engine.embed_pending().is_err());
+        let store = engine.store();
+        assert!(!store.has_vectors().unwrap());
+        assert_eq!(store.meta_get("embed_model").unwrap(), None);
+        assert_eq!(store.pending_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn auto_search_ignores_vectors_of_another_model() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let engine = engine_after_model_change(root.path(), data.path());
+        let hits = engine
+            .search(&SearchArgs {
+                query: "deploy".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "n.md");
     }
 
     #[test]
