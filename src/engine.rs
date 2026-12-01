@@ -246,14 +246,18 @@ impl Engine {
         if !enabled {
             return Ok(0);
         }
-        if self
-            .store()
-            .drop_foreign_vectors(&self.config.embed.model)?
-        {
-            eprintln!(
-                "lessmemory: embedding model changed to {}, re-embedding every note",
-                self.config.embed.model
-            );
+        let model = self.config.embed.model.clone();
+        if self.store().has_vectors()? && !self.store().has_vectors_for(&model)? {
+            // The configured model changed. Load it before discarding the old
+            // vectors, so that a typo in the configuration costs nothing: until it
+            // loads, search ignores the old vectors and auto mode uses text only.
+            let (dim, _) = {
+                let mut e = self.embedder.lock().unwrap_or_else(|e| e.into_inner());
+                e.embed(&[String::new()])?
+            };
+            // A different model drops every vector and requeues every chunk.
+            self.store().ensure_vectors(&model, dim)?;
+            eprintln!("lessmemory: embedding model changed to {model}, re-embedding every note");
         }
         loop {
             let pending = self.store().pending_chunks(batch)?;
@@ -769,7 +773,7 @@ mod tests {
     }
 
     /// An index whose only note was embedded by `old-model`, opened by an engine
-    /// configured for `new-model` (which cannot load: there is no such model).
+    /// configured for another model, which cannot load.
     fn engine_after_model_change(root: &std::path::Path, data: &std::path::Path) -> Arc<Engine> {
         std::fs::write(root.join("n.md"), "# Deploy\nrelease steps\n").unwrap();
         {
@@ -796,17 +800,21 @@ mod tests {
     }
 
     #[test]
-    fn model_change_requeues_every_chunk() {
+    fn model_change_keeps_old_vectors_until_the_new_model_loads() {
         let root = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let engine = engine_after_model_change(root.path(), data.path());
-        // Nothing is pending, yet the old vectors must go. Embedding the requeued
-        // chunk then fails, since the new model does not exist.
+        // Nothing is pending, yet the change is noticed: the new model is loaded
+        // first. It cannot load here (the model does not exist, and in tests the
+        // worker executable is the test binary), so the old vectors must survive.
         assert!(engine.embed_pending().is_err());
         let store = engine.store();
-        assert!(!store.has_vectors().unwrap());
-        assert_eq!(store.meta_get("embed_model").unwrap(), None);
-        assert_eq!(store.pending_count().unwrap(), 1);
+        assert!(store.has_vectors().unwrap());
+        assert_eq!(
+            store.meta_get("embed_model").unwrap().as_deref(),
+            Some("old-model")
+        );
+        assert!(!store.has_vectors_for("/nonexistent/new-model").unwrap());
     }
 
     #[test]
