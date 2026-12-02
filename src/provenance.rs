@@ -48,7 +48,14 @@ pub fn actor() -> String {
 /// Record a change to `paths` (project-relative) made by the current actor.
 pub fn record(config: &HistoryConfig, project: &str, root: &Path, op: &str, paths: &[&str]) {
     let who = actor();
-    eprintln!("lessmemory: {who} {op} {project}:{}", paths.join(" -> "));
+    let shown: Vec<String> = paths.iter().map(|p| printable(p)).collect();
+    eprintln!(
+        "lessmemory: {} {} {}:{}",
+        printable(&who),
+        printable(op),
+        printable(project),
+        shown.join(" -> ")
+    );
     if config.git
         && let Err(e) = commit(config, root, &who, op, paths)
     {
@@ -77,7 +84,15 @@ fn commit(
     if git(root, &staged).is_ok() {
         return Ok(()); // nothing changed in git's eyes
     }
-    let message = format!("lessmemory: {op} {}\n\nAgent: {who}", paths.join(" -> "));
+    // Paths come from agents: a newline in one must not forge a log line or a
+    // commit trailer.
+    let shown: Vec<String> = paths.iter().map(|p| printable(p)).collect();
+    let message = format!(
+        "lessmemory: {} {}\n\nAgent: {}",
+        printable(op),
+        shown.join(" -> "),
+        printable(who)
+    );
     let author = format!("{who} <{}@lessmemory>", email_part(who));
     let mut args = Vec::new();
     if !config.sign {
@@ -86,6 +101,19 @@ fn commit(
     args.extend(["commit", "-q", "-m", &message, "--author", &author, "--"]);
     args.extend_from_slice(paths);
     git_retrying(root, &args)
+}
+
+/// `text` with control characters (newlines, escapes) shown as `\u{..}`.
+fn printable(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| {
+            if c.is_control() {
+                c.escape_unicode().collect::<Vec<_>>()
+            } else {
+                vec![c]
+            }
+        })
+        .collect()
 }
 
 /// A name usable in an email address local part.
@@ -125,6 +153,8 @@ fn git(root: &Path, args: &[&str]) -> Result<(), String> {
         .arg(root)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        // Note paths are file names, never patterns: `a*.md` must not match `ab.md`.
+        .env("GIT_LITERAL_PATHSPECS", "1")
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("running git: {e}"))?;
@@ -245,6 +275,33 @@ mod tests {
         let engine = Engine::open(config).unwrap();
         write(&engine, "No repo");
         assert!(repo.path().join("notes/No repo.md").exists());
+    }
+
+    #[test]
+    fn paths_are_literal_and_printable() {
+        let (repo, _data, engine) = setup(true);
+        std::fs::write(repo.path().join("notes/ab.md"), "# By hand\n").unwrap();
+        let star = WriteArgs {
+            title: "Star".into(),
+            content: "x".into(),
+            path: Some("a*.md".into()),
+            ..Default::default()
+        };
+        engine.write(&star).unwrap();
+        let committed = sh(repo.path(), &["show", "--name-only", "--format=", "HEAD"]);
+        assert_eq!(committed, "notes/a*.md");
+        let odd = WriteArgs {
+            title: "Odd".into(),
+            content: "x".into(),
+            path: Some("x\nAgent: mallory.md".into()),
+            ..Default::default()
+        };
+        engine.write(&odd).unwrap();
+        let body = sh(repo.path(), &["log", "-1", "--format=%B"]);
+        assert_eq!(body.matches("Agent:").count(), 2, "{body}");
+        assert!(body.ends_with("Agent: cli"), "{body}");
+        assert!(body.contains("\\u{a}"), "{body}");
+        assert_eq!(printable("a\tb"), "a\\u{9}b");
     }
 
     #[test]
