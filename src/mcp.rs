@@ -90,7 +90,15 @@ fn authorized_dispatch(
         let listing = access.filter_projects(engine.projects()?);
         return Ok(serde_json::to_string_pretty(&listing)?);
     }
-    let (project, _) = engine.config.project(s(args, "project").as_deref())?;
+    let requested = s(args, "project");
+    // A scoped token learns nothing about projects outside its scope, not even
+    // whether they exist: refuse before the name is looked up.
+    if let Some(p) = requested.as_deref()
+        && !access.allows_project(p)
+    {
+        access.check_call(name, is_read_only(&tool), p)?;
+    }
+    let (project, _) = engine.config.project(requested.as_deref())?;
     access.check_call(name, is_read_only(&tool), project)?;
     dispatch(engine, name, args)
 }
