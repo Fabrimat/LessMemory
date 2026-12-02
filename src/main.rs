@@ -1,5 +1,6 @@
 //! lessmemory: a tiny, local-first Markdown memory server for AI agents.
 
+mod auth;
 mod config;
 mod embed;
 mod engine;

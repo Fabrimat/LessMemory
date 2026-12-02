@@ -9,6 +9,7 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
+use crate::auth::Access;
 use crate::engine::{EditArgs, Engine, SearchArgs, WriteArgs};
 use crate::search::Filters;
 
@@ -19,8 +20,9 @@ gotchas, conventions, how-tos. Prefer editing an existing note over creating a n
 duplicate. Use facts (`- [category] text`) and links (`- kind [[Other Note]]`) to \
 structure notes. Never store secrets or confidential third-party code.";
 
-/// Handle one JSON-RPC message. Returns `None` for notifications.
-pub fn handle(engine: &Arc<Engine>, msg: &Value) -> Option<Value> {
+/// Handle one JSON-RPC message for a caller with `access`. Returns `None` for
+/// notifications.
+pub fn handle(engine: &Arc<Engine>, msg: &Value, access: &Access) -> Option<Value> {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
@@ -31,8 +33,8 @@ pub fn handle(engine: &Arc<Engine>, msg: &Value) -> Option<Value> {
     let result = match method {
         "initialize" => Ok(initialize(&params)),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_list() })),
-        "tools/call" => Ok(call_tool(engine, &params)),
+        "tools/list" => Ok(json!({ "tools": visible_tools(access) })),
+        "tools/call" => Ok(call_tool(engine, &params, access)),
         "resources/list" => Ok(json!({ "resources": [] })),
         "prompts/list" => Ok(json!({ "prompts": [] })),
         _ => Err((-32601, format!("method not found: {method}"))),
@@ -61,13 +63,53 @@ fn initialize(params: &Value) -> Value {
     })
 }
 
-fn call_tool(engine: &Arc<Engine>, params: &Value) -> Value {
+/// The tools a caller may use: a read-only token does not even see the others,
+/// which also keeps its agents' context smaller.
+fn visible_tools(access: &Access) -> Vec<Value> {
+    tool_list()
+        .into_iter()
+        .filter(|t| !access.read_only || is_read_only(t))
+        .collect()
+}
+
+fn is_read_only(tool: &Value) -> bool {
+    tool["annotations"]["readOnlyHint"].as_bool() == Some(true)
+}
+
+/// Check a call against the caller's access, then run it.
+fn authorized_dispatch(
+    engine: &Arc<Engine>,
+    name: &str,
+    args: &Value,
+    access: &Access,
+) -> Result<String> {
+    let Some(tool) = tool_list().into_iter().find(|t| t["name"] == name) else {
+        return dispatch(engine, name, args); // reports the unknown tool
+    };
+    if name == "projects" {
+        let listing = access.filter_projects(engine.projects()?);
+        return Ok(serde_json::to_string_pretty(&listing)?);
+    }
+    let requested = s(args, "project");
+    // A scoped token learns nothing about projects outside its scope, not even
+    // whether they exist: refuse before the name is looked up.
+    if let Some(p) = requested.as_deref()
+        && !access.allows_project(p)
+    {
+        access.check_call(name, is_read_only(&tool), p)?;
+    }
+    let (project, _) = engine.config.project(requested.as_deref())?;
+    access.check_call(name, is_read_only(&tool), project)?;
+    dispatch(engine, name, args)
+}
+
+fn call_tool(engine: &Arc<Engine>, params: &Value, access: &Access) -> Value {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
     let args = params
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    match dispatch(engine, name, &args) {
+    match authorized_dispatch(engine, name, &args, access) {
         Ok(text) => json!({ "content": [{ "type": "text", "text": text }] }),
         // Tool failures are results with isError, so the model can read and adapt.
         Err(e) => {

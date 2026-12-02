@@ -138,6 +138,11 @@ The note syntax (facts, links, sections) is described in
 - Binds to loopback by default. Binding to any non-loopback address (including
   socket activation) without `server.token` (or `LESSMEMORY_TOKEN`) is refused at
   startup; requests must then send `Authorization: Bearer`. An empty token counts as unset.
+- Scoped tokens: `[[server.tokens]]` entries add named tokens, each optionally
+  limited to some `projects` and/or `read_only` (a read-only token does not even
+  see the tools that change notes). `server.token` keeps full access. Secrets can
+  come from the environment with `token_env`. See
+  [`examples/config.toml`](examples/config.toml).
 - Without a token, requests whose `Host` or `Origin` is not localhost, 127.0.0.1 or
   [::1] are refused (DNS rebinding defense).
 - JSON-RPC batch arrays are rejected (batching was removed from MCP).
