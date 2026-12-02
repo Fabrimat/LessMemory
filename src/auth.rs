@@ -225,6 +225,13 @@ mod tests {
                 .get("isError")
                 .is_none()
         );
+        // An unknown project gets the same answer as a forbidden one.
+        let ghost = call(&reader, "list", json!({"project": "ghost"}));
+        let ghost = ghost["content"][0]["text"].as_str().unwrap();
+        assert!(
+            ghost.contains("allowed: work") && !ghost.contains("main"),
+            "{ghost}"
+        );
         let projects = call(&reader, "projects", json!({}));
         let text = projects["content"][0]["text"].as_str().unwrap();
         assert!(
