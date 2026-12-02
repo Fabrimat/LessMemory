@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::embed::Embedder;
+use crate::history;
 use crate::indexer::{self, checksum};
 use crate::note;
 use crate::paths;
@@ -355,6 +356,8 @@ impl Engine {
         paths::atomic_write(&full, &text)?;
         indexer::index_one(&mut self.store(), project, root, &rel)?;
         self.kick();
+        let op = if exists { "overwrite" } else { "write" };
+        history::record(&self.config.history, project, root, op, &[&rel]);
         Ok(Written {
             path: rel,
             title: args.title.trim().to_string(),
@@ -382,6 +385,8 @@ impl Engine {
         paths::atomic_write(&full, &updated)?;
         indexer::index_one(&mut self.store(), project, root, &row.path)?;
         self.kick();
+        let op = format!("edit ({})", args.operation);
+        history::record(&self.config.history, project, root, &op, &[&row.path]);
         Ok(Written {
             path: row.path,
             title: row.title,
@@ -397,6 +402,7 @@ impl Engine {
         let full = paths::contained(root, &row.path)?;
         std::fs::remove_file(&full).with_context(|| format!("deleting {}", row.path))?;
         self.store().remove(project, &row.path)?;
+        history::record(&self.config.history, project, root, "delete", &[&row.path]);
         Ok(row.path)
     }
 
@@ -434,6 +440,13 @@ impl Engine {
         indexer::index_one(&mut store, project, root, &dest)?;
         drop(store);
         self.kick();
+        history::record(
+            &self.config.history,
+            project,
+            root,
+            "move",
+            &[&row.path, &dest],
+        );
         Ok(dest)
     }
 

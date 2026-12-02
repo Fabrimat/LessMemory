@@ -100,7 +100,7 @@ fn authorized_dispatch(
     }
     let (project, _) = engine.config.project(requested.as_deref())?;
     access.check_call(name, is_read_only(&tool), project)?;
-    dispatch(engine, name, args)
+    crate::history::with_actor(&access.name, || dispatch(engine, name, args))
 }
 
 fn call_tool(engine: &Arc<Engine>, params: &Value, access: &Access) -> Value {

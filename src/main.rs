@@ -4,6 +4,7 @@ mod auth;
 mod config;
 mod embed;
 mod engine;
+mod history;
 mod hook;
 mod indexer;
 mod mcp;

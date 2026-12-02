@@ -21,6 +21,7 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub server: ServerConfig,
     pub embed: EmbedConfig,
+    pub history: crate::history::HistoryConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -90,6 +91,7 @@ impl Default for Config {
             data_dir: xdg_dir("XDG_DATA_HOME", ".local/share").join("lessmemory"),
             server: ServerConfig::default(),
             embed: EmbedConfig::default(),
+            history: Default::default(),
         }
     }
 }
