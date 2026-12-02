@@ -17,6 +17,12 @@ bind = "127.0.0.1:8765"
 # projects = ["work"]                # omit for all projects
 # read_only = true                   # only search, read, list, ...
 
+[history]
+# Commit every change made through lessmemory to the project's git repository,
+# with the agent (token name) as author. Off by default.
+# git = true
+# sign = false   # true: sign as git's config says (may wait for a passphrase)
+
 [embed]
 enabled = true
 # Any Model2Vec model on Hugging Face, or a local directory.
@@ -25,9 +31,3 @@ idle_timeout_secs = 60
 batch_size = 64
 # Drop semantic hits with cosine similarity below this. Use about 0.3 with potion-base-8M.
 # min_similarity = 0.2
-
-[history]
-# Commit every change made through lessmemory to the project's git repository,
-# with the agent (token name) as author. Off by default.
-# git = true
-# sign = false   # true: sign as git's config says (may wait for a passphrase)

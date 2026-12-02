@@ -133,21 +133,6 @@ the agent: on any error they print nothing and exit 0.
 The note syntax (facts, links, sections) is described in
 [`docs/FORMAT.md`](docs/FORMAT.md).
 
-## History
-
-Every change made through LessMemory is logged with who made it (the scoped
-token's name, `default` for `server.token`, `cli` for the command line), for
-example `lessmemory: alice edit (append) main:ops/release.md`.
-
-With `[history] git = true`, each change is also committed at once to the git
-repository holding the project, touching only that change's paths, with the caller
-as the commit author (and an `Agent:` trailer). `git log --format='%an %ad %s' --
-<note>` then shows who wrote what. Changes made outside LessMemory are not
-committed; a periodic `git add -A && git commit` (cron or a systemd timer) keeps
-working alongside and picks them up. If git is busy, the change is left for that
-commit; a failed commit never fails the tool call. Commits are not signed unless
-`sign = true`, since signing may wait for a passphrase.
-
 ## Security
 
 - Binds to loopback by default. Binding to any non-loopback address (including
@@ -163,6 +148,21 @@ commit; a failed commit never fails the tool call. Commits are not signed unless
 - JSON-RPC batch arrays are rejected (batching was removed from MCP).
 - Every path from a tool call is validated: no absolute paths, no `..`, no hidden
   segments, no symlink escapes, `.md` only. Writes are atomic.
+
+## History
+
+Every change made through LessMemory is logged with who made it (the scoped
+token's name, `default` for `server.token`, `cli` for the command line), for
+example `lessmemory: alice edit (append) main:ops/release.md`.
+
+With `[history] git = true`, each change is also committed at once to the git
+repository holding the project, touching only that change's paths, with the caller
+as the commit author (and an `Agent:` trailer). `git log --format='%an %ad %s' --
+<note>` then shows who wrote what. Changes made outside LessMemory are not
+committed; a periodic `git add -A && git commit` (cron or a systemd timer) keeps
+working alongside and picks them up. If git is busy, the change is left for that
+commit; a failed commit never fails the tool call. Commits are not signed unless
+`sign = true`, since signing may wait for a passphrase.
 
 ## License
 

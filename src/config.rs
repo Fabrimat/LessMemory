@@ -21,7 +21,7 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub server: ServerConfig,
     pub embed: EmbedConfig,
-    pub history: crate::history::HistoryConfig,
+    pub history: crate::provenance::HistoryConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
