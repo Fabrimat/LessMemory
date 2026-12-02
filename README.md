@@ -129,13 +129,15 @@ the agent: on any error they print nothing and exit 0.
 | `recent` | Notes changed in the last N days |
 | `move`, `delete` | File operations, confined to the project directory |
 | `projects` | Configured projects and note counts |
+| `facts` | Facts (`- [category] text`) across notes, by category, tag, folder or text |
+| `doctor` | Health report: broken links, duplicate titles, empty and near-duplicate notes |
 
 The note syntax (facts, links, sections) is described in
 [`docs/FORMAT.md`](docs/FORMAT.md).
 
 ## Maintenance
 
-`lessmemory doctor [--project NAME] [--similarity 0.92]` prints a read-only JSON
+`lessmemory doctor [--project NAME] [--similarity 0.92]` (also the `doctor` tool) prints a read-only JSON
 report: links whose target does not exist, notes sharing a title or permalink
 (which `edit`, `move` and `delete` refuse as ambiguous), empty notes, and, when
 embeddings exist, pairs of notes whose content is nearly the same.

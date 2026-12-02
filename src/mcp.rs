@@ -219,6 +219,42 @@ pub fn dispatch(engine: &Arc<Engine>, name: &str, args: &Value) -> Result<String
                 .join("\n"))
         }
         "projects" => Ok(serde_json::to_string_pretty(&engine.projects()?)?),
+        "facts" => {
+            let (project, _) = engine.config.project(project)?;
+            let query = crate::facts::Query {
+                category: s(args, "category"),
+                tag: s(args, "tag"),
+                folder: s(args, "folder"),
+                contains: s(args, "contains"),
+                limit: n(args, "limit").map_or(100, |v| v.min(500) as usize),
+            };
+            let found = crate::facts::query(&engine.store(), project, &query)?;
+            if found.is_empty() {
+                return Ok("No matching facts.".into());
+            }
+            // One line per fact keeps the answer small.
+            Ok(found
+                .iter()
+                .map(|f| {
+                    format!(
+                        "- [{}] {} ({})",
+                        f["category"].as_str().unwrap_or(""),
+                        f["text"].as_str().unwrap_or(""),
+                        f["path"].as_str().unwrap_or("")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
+        "doctor" => {
+            let (project, _) = engine.config.project(project)?;
+            let similarity = args
+                .get("similarity")
+                .and_then(Value::as_f64)
+                .map_or(0.92, |v| v as f32);
+            let report = crate::doctor::report(&engine.store(), project, similarity)?;
+            Ok(serde_json::to_string_pretty(&report)?)
+        }
         other => Err(anyhow!("unknown tool '{other}'")),
     }
 }
@@ -326,6 +362,27 @@ pub fn tool_list() -> Vec<Value> {
             false,
         ),
         tool(
+            "facts",
+            "List `- [category] text` facts across notes. Filters: category, tag, folder, contains.",
+            json!({
+                "category": { "type": "string" },
+                "tag": { "type": "string" },
+                "folder": { "type": "string" },
+                "contains": { "type": "string" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+                "project": project,
+            }),
+            &[],
+            true,
+        ),
+        tool(
+            "doctor",
+            "Memory health report: broken links, duplicate titles, empty and near-duplicate notes.",
+            json!({ "similarity": { "type": "number" }, "project": project }),
+            &[],
+            true,
+        ),
+        tool(
             "projects",
             "List projects with note counts.",
             json!({}),
@@ -333,4 +390,47 @@ pub fn tool_list() -> Vec<Value> {
             true,
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doctor_and_facts_are_read_only_and_small() {
+        let tools = tool_list();
+        for name in ["doctor", "facts"] {
+            let t = tools.iter().find(|t| t["name"] == name).unwrap();
+            assert_eq!(t["annotations"]["readOnlyHint"], true, "{name}");
+            assert!(t["description"].as_str().unwrap().len() <= 100, "{name}");
+        }
+    }
+
+    #[test]
+    fn doctor_and_facts_answer_over_dispatch() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("r.md"),
+            "# R\n- [decision] Tag first #release\n- [[Nowhere]]\n",
+        )
+        .unwrap();
+        let mut config = crate::config::Config::default();
+        config.projects.clear();
+        config
+            .projects
+            .insert("p".into(), root.path().to_path_buf());
+        config.default_project = "p".into();
+        config.data_dir = data.path().to_path_buf();
+        config.embed.enabled = false;
+        let engine = Engine::open(config).unwrap();
+        engine.scan_all(false).unwrap();
+        let facts = dispatch(&engine, "facts", &json!({"tag": "release"})).unwrap();
+        assert_eq!(facts, "- [decision] Tag first #release (r.md)");
+        let none = dispatch(&engine, "facts", &json!({"category": "gotcha"})).unwrap();
+        assert_eq!(none, "No matching facts.");
+        let report: Value =
+            serde_json::from_str(&dispatch(&engine, "doctor", &json!({})).unwrap()).unwrap();
+        assert_eq!(report["unresolved_links"][0]["target"], "Nowhere");
+    }
 }
