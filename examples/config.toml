@@ -10,6 +10,13 @@ main = "~/memory"
 bind = "127.0.0.1:8765"
 # token = "change-me"   # or set LESSMEMORY_TOKEN; required (startup is refused without it) if you bind beyond loopback
 
+# Named tokens with limited rights (server.token above keeps full access).
+# [[server.tokens]]
+# name = "dashboard"                 # shown in errors
+# token_env = "LESSMEMORY_TOKEN_DASHBOARD"   # or: token = "..."
+# projects = ["work"]                # omit for all projects
+# read_only = true                   # only search, read, list, ...
+
 [embed]
 enabled = true
 # Any Model2Vec model on Hugging Face, or a local directory.

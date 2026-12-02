@@ -22,6 +22,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::Value;
 use tokio::net::TcpListener;
 
+use crate::auth::{self, Access};
 use crate::engine::Engine;
 use crate::mcp;
 
@@ -39,7 +40,7 @@ pub fn serve_http(engine: Arc<Engine>, bind: &str) -> Result<()> {
         let listener = bind_listener(bind).await?;
         check_exposure(
             listener.local_addr()?,
-            engine.config.server.token.as_deref(),
+            engine.config.server.requires_token(),
         )?;
         eprintln!(
             "lessmemory: serving MCP on http://{}/mcp",
@@ -93,8 +94,8 @@ async fn bind_listener(bind: &str) -> Result<TcpListener> {
 }
 
 /// Refuse to serve beyond loopback without a bearer token.
-fn check_exposure(addr: SocketAddr, token: Option<&str>) -> Result<()> {
-    if !addr.ip().is_loopback() && token.is_none() {
+fn check_exposure(addr: SocketAddr, requires_token: bool) -> Result<()> {
+    if !addr.ip().is_loopback() && !requires_token {
         bail!(
             "refusing to listen on {addr}: it is not a loopback address and no token is set; \
              set server.token (or LESSMEMORY_TOKEN) or bind to 127.0.0.1"
@@ -107,27 +108,31 @@ async fn route(
     engine: Arc<Engine>,
     req: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
-    if let Some(expected) = &engine.config.server.token {
-        let ok = req
+    let access = if engine.config.server.requires_token() {
+        let presented = req
             .headers()
             .get(AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .is_some_and(|t| constant_time_eq(t.as_bytes(), expected.as_bytes()));
-        if !ok {
-            return Ok(plain(
-                StatusCode::UNAUTHORIZED,
-                "missing or wrong bearer token",
-            ));
+            .and_then(|v| v.strip_prefix("Bearer "));
+        match presented.and_then(|t| auth::authenticate(&engine.config.server, t)) {
+            Some(access) => access,
+            None => {
+                return Ok(plain(
+                    StatusCode::UNAUTHORIZED,
+                    "missing or wrong bearer token",
+                ));
+            }
         }
-    } else if !local_request(&req) {
+    } else if local_request(&req) {
+        Access::full("local")
+    } else {
         // Without a token, refuse foreign Host and Origin values (DNS rebinding).
         return Ok(plain(StatusCode::FORBIDDEN, "host or origin not allowed"));
-    }
+    };
 
     let path = req.uri().path().trim_end_matches('/');
     match (req.method(), path) {
-        (&Method::POST, "/mcp") => Ok(handle_post(engine, req).await),
+        (&Method::POST, "/mcp") => Ok(handle_post(engine, req, access).await),
         (&Method::GET, "/health") => {
             let body = tokio::task::spawn_blocking(move || engine.status())
                 .await
@@ -143,7 +148,11 @@ async fn route(
     }
 }
 
-async fn handle_post(engine: Arc<Engine>, req: Request<Incoming>) -> Response<Full<Bytes>> {
+async fn handle_post(
+    engine: Arc<Engine>,
+    req: Request<Incoming>,
+    access: Access,
+) -> Response<Full<Bytes>> {
     // The timer lives only while a body is being read.
     let read = tokio::time::timeout(
         Duration::from_secs(30),
@@ -171,7 +180,7 @@ async fn handle_post(engine: Arc<Engine>, req: Request<Incoming>) -> Response<Fu
     if message.is_array() {
         return json_response(StatusCode::BAD_REQUEST, batch_error().to_string());
     }
-    let reply = tokio::task::spawn_blocking(move || mcp::handle(&engine, &message)).await;
+    let reply = tokio::task::spawn_blocking(move || mcp::handle(&engine, &message, &access)).await;
     match reply {
         Ok(Some(v)) => json_response(StatusCode::OK, v.to_string()),
         Ok(None) => plain(StatusCode::ACCEPTED, ""),
@@ -236,10 +245,6 @@ fn local_request(req: &Request<Incoming>) -> bool {
     host_ok && origin_good
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
 fn json_response(status: StatusCode, body: String) -> Response<Full<Bytes>> {
     Response::builder()
         .status(status)
@@ -258,6 +263,8 @@ fn plain(status: StatusCode, text: &str) -> Response<Full<Bytes>> {
 
 /// MCP over stdio: newline-delimited JSON-RPC on stdin/stdout.
 pub fn serve_stdio(engine: Arc<Engine>) -> Result<()> {
+    // The process that spawned us owns it: full access.
+    let stdio = Access::full("stdio");
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -272,7 +279,7 @@ pub fn serve_stdio(engine: Arc<Engine>) -> Result<()> {
         }
         let reply = match serde_json::from_str::<Value>(&line) {
             Ok(Value::Array(_)) => Some(batch_error()),
-            Ok(msg) => mcp::handle(&engine, &msg),
+            Ok(msg) => mcp::handle(&engine, &msg, &stdio),
             Err(e) => Some(serde_json::json!({
                 "jsonrpc": "2.0", "id": null,
                 "error": { "code": -32700, "message": format!("parse error: {e}") }
@@ -348,11 +355,11 @@ mod tests {
         let lo6: SocketAddr = "[::1]:1".parse().unwrap();
         let any: SocketAddr = "0.0.0.0:1".parse().unwrap();
         let lan: SocketAddr = "192.168.1.5:1".parse().unwrap();
-        assert!(check_exposure(lo, None).is_ok());
-        assert!(check_exposure(lo6, None).is_ok());
-        assert!(check_exposure(any, None).is_err());
-        assert!(check_exposure(lan, None).is_err());
-        assert!(check_exposure(any, Some("t")).is_ok());
+        assert!(check_exposure(lo, false).is_ok());
+        assert!(check_exposure(lo6, false).is_ok());
+        assert!(check_exposure(any, false).is_err());
+        assert!(check_exposure(lan, false).is_err());
+        assert!(check_exposure(any, true).is_ok());
     }
 
     #[test]
