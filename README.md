@@ -149,6 +149,21 @@ The note syntax (facts, links, sections) is described in
 - Every path from a tool call is validated: no absolute paths, no `..`, no hidden
   segments, no symlink escapes, `.md` only. Writes are atomic.
 
+## History
+
+Every change made through LessMemory is logged with who made it (the scoped
+token's name, `default` for `server.token`, `cli` for the command line), for
+example `lessmemory: alice edit (append) main:ops/release.md`.
+
+With `[history] git = true`, each change is also committed at once to the git
+repository holding the project, touching only that change's paths, with the caller
+as the commit author (and an `Agent:` trailer). `git log --format='%an %ad %s' --
+<note>` then shows who wrote what. Changes made outside LessMemory are not
+committed; a periodic `git add -A && git commit` (cron or a systemd timer) keeps
+working alongside and picks them up. If git is busy, the change is left for that
+commit; a failed commit never fails the tool call. Commits are not signed unless
+`sign = true`, since signing may wait for a passphrase.
+
 ## License
 
 MIT

@@ -9,6 +9,7 @@ mod indexer;
 mod mcp;
 mod note;
 mod paths;
+mod provenance;
 mod search;
 mod server;
 mod store;
