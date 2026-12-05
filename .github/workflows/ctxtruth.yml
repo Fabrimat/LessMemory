@@ -18,7 +18,7 @@ jobs:
       # ctxtruth is not on npm yet, so it is built from source at this commit (keep it equal to
       # the SHA in `uses:` below). Once it is published with a v0 tag, drop the build step and the
       # `command` input and use `uses: Fabrimat/ctxtruth@v0`.
-      CTXTRUTH_SHA: 3156cce8102b04a4e897d012aad9884c5c73f7e9
+      CTXTRUTH_SHA: 33ad3428e077aa90409a7ec405134631f5a2b552
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,6 +38,6 @@ jobs:
           pm=$(node -p 'require("./package.json").packageManager.split("+")[0]')
           npx --yes "$pm" install --frozen-lockfile
           npx --yes "$pm" build
-      - uses: Fabrimat/ctxtruth@3156cce8102b04a4e897d012aad9884c5c73f7e9
+      - uses: Fabrimat/ctxtruth@33ad3428e077aa90409a7ec405134631f5a2b552
         with:
           command: node ${{ runner.temp }}/ctxtruth/dist/cli.js
